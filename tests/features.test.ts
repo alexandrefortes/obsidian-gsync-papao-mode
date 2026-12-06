@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { Platform, TFile } from 'obsidian';
 import { runSync, SyncState } from '../src/sync';
 import { configCategory, DEFAULT_CONFIG_SYNC, mergePluginLists, localPlugins, runConfigSync } from '../src/config-sync';
-import { isSharedDrivePath, withAllDrives } from '../src/drive';
 
 // These tests cover the desktop/iOS code path; Android transfers are covered in transfer.test.ts.
 (Platform as { isAndroidApp: boolean }).isAndroidApp = false;
@@ -123,7 +122,7 @@ test('whole-vault folder leaves other pairs\' vault folders alone, in both direc
   const v = fakeVault({ 'a.md': 'A', 'Work/w.md': 'W' });
   const d = fakeDrive({ 'Notes/b.md': 'B', 'Notes/Work/stray.md': 'S' });
   const state: SyncState = {};
-  const r = await runSync(v.app as any, d.drive as any, settings, state, hooks, { localPrefix: '', remotePath: 'Notes', otherPrefixes: ['Work'], readOnly: false });
+  const r = await runSync(v.app as any, d.drive as any, settings, state, hooks, { localPrefix: '', remoteRootId: 'Notes', otherPrefixes: ['Work'], readOnly: false });
   assert.deepEqual(r.errors, []);
   assert.deepEqual(d.calls.uploads, ['Notes/a.md']);
   assert.equal(v.text('b.md'), 'B');
@@ -135,7 +134,7 @@ test('an extra pair maps a vault folder to its own Drive folder', async () => {
   const v = fakeVault({ 'a.md': 'A', 'Work/w.md': 'W', 'Work/sub/x.md': 'X' });
   const d = fakeDrive({ 'Company/Shared/team.md': 'T' });
   const state: SyncState = {};
-  const r = await runSync(v.app as any, d.drive as any, settings, state, hooks, { localPrefix: 'Work', remotePath: 'Company/Shared', otherPrefixes: [], readOnly: false });
+  const r = await runSync(v.app as any, d.drive as any, settings, state, hooks, { localPrefix: 'Work', remoteRootId: 'Company/Shared', otherPrefixes: [], readOnly: false });
   assert.deepEqual(r.errors, []);
   assert.deepEqual(d.calls.uploads.sort(), ['Company/Shared/sub/x.md', 'Company/Shared/w.md']);
   assert.equal(v.text('Work/team.md'), 'T');
@@ -148,7 +147,7 @@ test('an extra pair maps a vault folder to its own Drive folder', async () => {
 test('view-only folder: Drive wins, local edits are kept as copies, nothing is uploaded or trashed', async () => {
   const v = fakeVault({});
   const d = fakeDrive({ 'Company/Shared/team.md': 'v1', 'Company/Shared/gone.md': 'G' });
-  const scope = { localPrefix: 'Work', remotePath: 'Company/Shared', otherPrefixes: [], readOnly: true };
+  const scope = { localPrefix: 'Work', remoteRootId: 'Company/Shared', otherPrefixes: [], readOnly: true };
   const state: SyncState = {};
   await runSync(v.app as any, d.drive as any, settings, state, hooks, scope);
   assert.equal(v.text('Work/team.md'), 'v1');
@@ -171,7 +170,7 @@ test('view-only folder: Drive wins, local edits are kept as copies, nothing is u
 test('view-only folder still downloads Drive changes', async () => {
   const v = fakeVault({});
   const d = fakeDrive({ 'S/t.md': 'v1' });
-  const scope = { localPrefix: 'Work', remotePath: 'S', otherPrefixes: [], readOnly: true };
+  const scope = { localPrefix: 'Work', remoteRootId: 'S', otherPrefixes: [], readOnly: true };
   const state: SyncState = {};
   await runSync(v.app as any, d.drive as any, settings, state, hooks, scope);
   d.edit('S/t.md', 'v2');
@@ -192,7 +191,7 @@ test('config categories: never GSync, window layout, hidden or unknown files', (
   assert.equal(configCategory('snippets/my.css', cfg), 'appearance');
   assert.equal(configCategory('community-plugins.json', cfg), 'pluginList');
   assert.equal(configCategory('plugins/dataview/main.js', cfg), 'plugins');
-  for (const never of ['plugins/gsync/data.json', 'plugins/gsync/transfers/x/data', 'plugins/gdrive-vault-sync/data.json',
+  for (const never of ['plugins/gsync-papao-mode/data.json', 'plugins/gsync/data.json', 'plugins/gsync/transfers/x/data', 'plugins/gdrive-vault-sync/data.json',
     'workspace.json', 'workspace-mobile.json', 'plugins/obsidian-git/data.json', 'plugins/excalidraw/main.js',
     'plugins/x/.git/HEAD', 'plugins/x/node_modules/a.js', 'notes.txt', 'plugins/manifest.json']) {
     assert.equal(configCategory(never, cfg), null, never);
@@ -210,7 +209,7 @@ test('plugin list merge keeps locally-kept plugins per device', () => {
 test('settings sync: a new device adopts Drive\'s setup without leaking GSync\'s own data', async () => {
   const v = fakeVault({
     '.obsidian/app.json': '{"a":1}',
-    '.obsidian/community-plugins.json': '["gsync","calendar"]',
+    '.obsidian/community-plugins.json': '["gsync-papao-mode","calendar"]',
     '.obsidian/plugins/gsync/data.json': '{"refreshToken":"SECRET"}',
     '.obsidian/plugins/calendar/main.js': 'cal',
     '.obsidian/workspace-mobile.json': 'phone layout',
@@ -227,7 +226,7 @@ test('settings sync: a new device adopts Drive\'s setup without leaking GSync\'s
   assert.deepEqual(r.errors, []);
   assert.ok(r.needsRestart);
   assert.equal(v.text('.obsidian/app.json'), '{"a":2}', 'first run adopts Drive\'s settings');
-  assert.deepEqual(JSON.parse(v.text('.obsidian/community-plugins.json')!).sort(), ['dataview', 'gsync'], 'GSync stays on; excluded plugin keeps local state');
+  assert.deepEqual(JSON.parse(v.text('.obsidian/community-plugins.json')!).sort(), ['dataview', 'gsync-papao-mode'], 'GSync stays on; excluded plugin keeps local state');
   assert.equal(v.text('.obsidian/plugins/dataview/main.js'), 'dv');
   assert.equal(v.text('.obsidian/workspace-mobile.json'), 'phone layout');
   assert.equal(d.text('Notes/.obsidian/workspace.json'), 'pc layout');
@@ -236,7 +235,7 @@ test('settings sync: a new device adopts Drive\'s setup without leaking GSync\'s
   assert.equal(d.text('Notes/.obsidian/plugins/calendar/main.js'), 'cal', 'device-only plugin files are shared (but stay off)');
 
   // Turn on a plugin on this device: Drive's list gets it, but never "gsync".
-  v.put('.obsidian/community-plugins.json', '["dataview","gsync","templater"]');
+  v.put('.obsidian/community-plugins.json', '["dataview","gsync-papao-mode","templater"]');
   const r2 = await runConfigSync(v.app as any, d.drive as any, cfg, 'Notes', state, { propagateDeletes: true, maxBytes: 0 });
   assert.deepEqual(r2.errors, []);
   assert.deepEqual(JSON.parse(d.text('Notes/.obsidian/community-plugins.json')!).sort(), ['dataview', 'obsidian-git', 'templater']);
@@ -253,32 +252,4 @@ test('settings sync: a new device adopts Drive\'s setup without leaking GSync\'s
   assert.equal(r4.uploaded + r4.downloaded + r4.deleted, 0);
   assert.equal(d.calls.uploads.length, before);
   assert.equal(r4.needsRestart, false);
-});
-
-// ---- Shared Drives ---------------------------------------------------------
-
-test('Shared Drive support is added to Drive file calls only', () => {
-  assert.equal(withAllDrives('https://www.googleapis.com/drive/v3/files/abc?alt=media'), 'https://www.googleapis.com/drive/v3/files/abc?alt=media&supportsAllDrives=true');
-  assert.equal(withAllDrives('https://www.googleapis.com/drive/v3/files'), 'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true');
-  assert.equal(withAllDrives('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable'), 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true');
-  const session = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=XYZ';
-  assert.equal(withAllDrives(session), session, 'resumable session URLs are used as given');
-  assert.equal(withAllDrives('https://www.googleapis.com/drive/v3/drives?q=x'), 'https://www.googleapis.com/drive/v3/drives?q=x');
-  const already = 'https://www.googleapis.com/drive/v3/files/a/permissions?supportsAllDrives=true';
-  assert.equal(withAllDrives(already), already);
-  assert.ok(isSharedDrivePath('Shared drives/Company/Notes'));
-  assert.ok(isSharedDrivePath('shared drives\\Company'));
-  assert.ok(!isSharedDrivePath('Obsidian/Shared drives'));
-});
-
-test('Shared Drive folders work only when the Teams add-on supplies a resolver', async () => {
-  const { DriveClient } = await import('../src/drive');
-  const drive = new DriveClient(async () => 'token');
-  await assert.rejects(drive.ensureFolderPath('Shared drives/Acme'), /GSync Teams add-on/);
-  const asked: string[] = [];
-  drive.sharedDriveResolver = async (name) => { asked.push(name); return 'drive-123'; };
-  assert.equal(await drive.ensureFolderPath('Shared drives/Acme'), 'drive-123');
-  assert.deepEqual(asked, ['Acme']);
-  assert.equal(await drive.ensureFolderPath('Shared drives/Acme'), 'drive-123');
-  assert.deepEqual(asked, ['Acme'], 'resolved once per sync');
 });

@@ -2,11 +2,8 @@ import { requestUrl } from "obsidian";
 
 const AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
-// Full Drive scope so the plugin can see files that already exist in the
-// chosen folder (drive.file would only see files this plugin created).
-export const SCOPE = "https://www.googleapis.com/auth/drive";
-export const DEFAULT_REDIRECT = "https://dg0988.github.io/ObsidianGSync/callback.html";
-export const PROTOCOL_ACTION = "gsync-auth";
+export const SCOPE = "https://www.googleapis.com/auth/drive.file";
+export const PROTOCOL_ACTION = "gsync-papao-auth";
 const PENDING_TTL_MS = 15 * 60 * 1000;
 
 export interface TokenSet {
@@ -17,6 +14,7 @@ export interface TokenSet {
 
 /** Saved between opening the browser and Google sending the user back. */
 export interface PendingAuth {
+  clientId: string;
   verifier: string;
   state: string;
   redirectUri: string;
@@ -27,6 +25,29 @@ interface TokenResponse {
   access_token: string;
   expires_in: number;
   refresh_token?: string;
+  scope?: string;
+}
+
+export function validRedirect(value: string): boolean {
+  try {
+    const uri = new URL(value);
+    return uri.protocol === "https:" && !uri.username && !uri.password && !uri.search && !uri.hash;
+  } catch {
+    return false;
+  }
+}
+
+function readToken(token: TokenResponse, requireScope: boolean) {
+  if ((requireScope || token.scope !== undefined) && token.scope?.trim() !== SCOPE) {
+    throw new Error("Google did not grant only drive.file. Revoke the old grant and use a dedicated OAuth project.");
+  }
+  if (typeof token.access_token !== "string" || !token.access_token || !Number.isFinite(token.expires_in) || token.expires_in <= 0) {
+    throw new Error("Google returned an invalid access token response.");
+  }
+  return {
+    accessToken: token.access_token,
+    expiresAt: Date.now() + (token.expires_in - 60) * 1000,
+  };
 }
 
 function base64url(bytes: Uint8Array): string {
@@ -50,14 +71,13 @@ export interface PreparedSignIn {
  * Builds the Google consent URL ahead of time. Mobile browsers only allow
  * opening a new page synchronously inside a tap, so the async crypto work
  * must be finished before the user taps "Sign in with Google".
- * The vault name rides along in `state` so the right vault is reopened.
  */
-export async function prepareSignIn(clientId: string, redirectUri: string, vaultName: string): Promise<PreparedSignIn> {
+export async function prepareSignIn(clientId: string, redirectUri: string): Promise<PreparedSignIn> {
+  if (!validRedirect(redirectUri)) throw new Error("Set your HTTPS callback URL first.");
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
   const challenge = base64url(new Uint8Array(digest));
-  const state =
-    base64url(crypto.getRandomValues(new Uint8Array(16))) + "~" + base64url(new TextEncoder().encode(vaultName));
+  const state = base64url(crypto.getRandomValues(new Uint8Array(32)));
 
   const params = new URLSearchParams({
     client_id: clientId,
@@ -67,17 +87,19 @@ export async function prepareSignIn(clientId: string, redirectUri: string, vault
     code_challenge: challenge,
     code_challenge_method: "S256",
     access_type: "offline",
+    include_granted_scopes: "false",
     prompt: "consent",
     state,
   });
   return {
     url: `${AUTH_URL}?${params.toString()}`,
-    pending: { verifier, state, redirectUri, createdAt: Date.now() },
+    pending: { clientId, verifier, state, redirectUri, createdAt: Date.now() },
   };
 }
 
 export function isPendingValid(p: PendingAuth | null | undefined): p is PendingAuth {
-  return !!p && Date.now() - p.createdAt < PENDING_TTL_MS;
+  const age = p ? Date.now() - p.createdAt : NaN;
+  return age >= 0 && age < PENDING_TTL_MS;
 }
 
 export async function exchangeCode(
@@ -100,15 +122,15 @@ export async function exchangeCode(
     }),
     throw: false,
   });
-  if (r.status !== 200) throw new Error(`Token exchange failed (${r.status}): ${r.text}`);
+  if (r.status !== 200) throw new Error(`Google token exchange failed (${r.status}). Check your OAuth settings and try again.`);
   const j = r.json as TokenResponse;
-  if (!j.refresh_token) {
+  const token = readToken(j, true);
+  if (typeof j.refresh_token !== "string" || !j.refresh_token) {
     throw new Error("Google did not return a refresh token. Remove the app at myaccount.google.com/permissions and sign in again.");
   }
   return {
-    accessToken: j.access_token,
+    ...token,
     refreshToken: j.refresh_token,
-    expiresAt: Date.now() + (j.expires_in - 60) * 1000,
   };
 }
 
@@ -138,8 +160,9 @@ export async function refreshAccessToken(
     if (r.text.includes("invalid_client") || r.text.includes("unauthorized_client")) {
       throw new Error("Google rejected the client ID/secret. If you switched OAuth clients, sign in again with the new one.");
     }
-    throw new Error(`Token refresh failed (${r.status}): ${r.text}`);
+    throw new Error(`Google token refresh failed (${r.status}).`);
   }
   const j = r.json as TokenResponse;
-  return { accessToken: j.access_token, expiresAt: Date.now() + (j.expires_in - 60) * 1000 };
+  // Google can omit scope on refresh. The stored grant was scope-checked at exchange.
+  return readToken(j, false);
 }

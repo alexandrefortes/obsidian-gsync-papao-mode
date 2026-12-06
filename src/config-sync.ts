@@ -1,5 +1,6 @@
 import type { App, DataAdapter } from "obsidian";
 import type { DriveClient, RemoteFile } from "./drive";
+import { pathKey, safePathSegment } from "./drive";
 import type { SyncRecord, SyncState } from "./sync";
 
 /**
@@ -31,7 +32,7 @@ export const DEFAULT_CONFIG_SYNC: ConfigSyncSettings = {
 };
 
 /** Plugins that must never be synced: GSync's own sign-in data and per-device state live there. */
-export const ALWAYS_LOCAL_PLUGINS = ["gsync", "gdrive-vault-sync"];
+export const ALWAYS_LOCAL_PLUGINS = ["gsync-papao-mode", "gsync", "gdrive-vault-sync"];
 
 /** Per-device files: window layout and recent files. */
 const NEVER_SYNC_FILES = new Set(["workspace.json", "workspace-mobile.json"]);
@@ -46,7 +47,7 @@ export function parsePluginList(raw: string): string[] {
 }
 
 export function localPlugins(cfg: ConfigSyncSettings): Set<string> {
-  return new Set([...ALWAYS_LOCAL_PLUGINS, ...parsePluginList(cfg.excludedPlugins)]);
+  return new Set([...ALWAYS_LOCAL_PLUGINS, ...parsePluginList(cfg.excludedPlugins)].map(pathKey));
 }
 
 /**
@@ -55,7 +56,7 @@ export function localPlugins(cfg: ConfigSyncSettings): Set<string> {
  */
 export function configCategory(rel: string, cfg: ConfigSyncSettings): ConfigCategory | null {
   const parts = rel.split("/");
-  if (parts.some((p) => !p || p.startsWith(".") || p === "node_modules")) return null;
+  if (parts.some((p) => !safePathSegment(p) || pathKey(p) === "node_modules")) return null;
   const name = parts[parts.length - 1];
   if (name === "desktop.ini" || name === "Thumbs.db") return null;
   let cat: ConfigCategory | null = null;
@@ -67,7 +68,7 @@ export function configCategory(rel: string, cfg: ConfigSyncSettings): ConfigCate
   } else if (parts[0] === "themes" || parts[0] === "snippets") {
     cat = "appearance";
   } else if (parts[0] === "plugins" && parts.length >= 3) {
-    if (localPlugins(cfg).has(parts[1])) return null;
+    if (localPlugins(cfg).has(pathKey(parts[1]))) return null;
     cat = "plugins";
   }
   return cat && cfg[cat] ? cat : null;
@@ -87,8 +88,8 @@ function parseIds(text: string): string[] | null {
  * (GSync itself and the exclude list) keep `keepLocalFrom`'s on/off state.
  */
 export function mergePluginLists(primary: string[], keepLocalFrom: string[], local: Set<string>): string[] {
-  const out = primary.filter((id) => !local.has(id));
-  for (const id of keepLocalFrom) if (local.has(id) && !out.includes(id)) out.push(id);
+  const out = primary.filter((id) => !local.has(pathKey(id)));
+  for (const id of keepLocalFrom) if (local.has(pathKey(id)) && !out.includes(id)) out.push(id);
   return out;
 }
 
@@ -198,8 +199,8 @@ export async function runConfigSync(
     // Drive's list wins on the first run and whenever this device didn't change its own list.
     const fromDrive = R !== null && (!s || !lChanged || L === null);
     const merged = fromDrive ? mergePluginLists(R, L ?? [], keepLocal) : mergePluginLists(L ?? [], L ?? [], keepLocal);
-    // This code runs inside GSync, so GSync is on: never let a synced list turn it off.
-    if (!merged.includes("gsync")) merged.push("gsync");
+    // Keep the running fork enabled on this device and separate across devices.
+    if (!merged.includes("gsync-papao-mode")) merged.push("gsync-papao-mode");
     if (L === null || !sameSet(L, merged)) await write(rel, enc.encode(JSON.stringify(merged, null, 2)).buffer);
     // What Drive should hold: this device's shared entries, plus Drive's state for locally-kept plugins.
     const forDrive = mergePluginLists(merged, R ?? [], keepLocal);

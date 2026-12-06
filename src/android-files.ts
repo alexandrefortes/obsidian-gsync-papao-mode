@@ -63,7 +63,7 @@ export class AndroidFiles {
   private root: string;
   readonly blockedPaths = new Set<string>();
   constructor(private adapter: DataAdapter, configDir: string) {
-    this.root = `${configDir}/plugins/gsync/transfers`;
+    this.root = `${configDir}/plugins/gsync-papao-mode/transfers`;
     if (typeof adapter.appendBinary !== 'function') throw new Error('Android streaming requires Obsidian 1.12.3 or later');
   }
   assertUnchanged(path: string, expected: Snapshot): Promise<void> {

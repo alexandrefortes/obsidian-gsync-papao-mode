@@ -47,7 +47,8 @@ export async function uploadChunks(req: TransferRequest, size: number, chunks: B
   const location = header(start, 'Location');
   if (!location) throw new Error('Drive did not return an upload session');
   const url = new URL(location);
-  if (url.protocol !== 'https:' || !url.hostname.endsWith('.googleapis.com') || url.username || url.password) {
+  if (url.origin !== 'https://www.googleapis.com' || url.username || url.password || url.hash ||
+    !/^\/upload\/drive\/v3\/files(?:\/[A-Za-z0-9_-]+)?$/.test(url.pathname) || !url.searchParams.get('upload_id')) {
     throw new Error('Invalid Drive upload session');
   }
   let offset = 0;

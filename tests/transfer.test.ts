@@ -1,11 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DriveClient } from '../src/drive';
+import { DriveClient, FOLDER_MIME } from '../src/drive';
 (globalThis as any).window ??= globalThis;
 const chunkSize = 1024 * 1024;
 const remote = { id: 'test', name: 'large.bin', mimeType: 'application/octet-stream', size: String(chunkSize * 2 + 7), md5Checksum: 'test-md5', modifiedTime: 'time', version: '1' };
 const bytes = new Uint8Array(Number(remote.size));
 for (let i=0;i<bytes.length;i++) bytes[i]=i%251;
+import { downloadChunks, uploadChunks, type TransferRequest } from '../src/drive-transfer';
+const request: TransferRequest = (url, options) => (globalThis as any).requestUrlMock({url, ...options});
+const transfer = {
+ downloadChunks: (...args: Parameters<typeof downloadChunks> extends [any, ...infer T] ? T : never) => downloadChunks(request, ...args),
+ uploadChunks: (...args: Parameters<typeof uploadChunks> extends [any, ...infer T] ? T : never) => uploadChunks(request, ...args),
+};
 const response = (status: number, json: any = {}, data = new ArrayBuffer(0), headers = {}) => ({status,json,arrayBuffer:data,headers,text:''});
 function downloadMock(breakRange = false) {
  const ranges: string[]=[];
@@ -20,22 +26,22 @@ function downloadMock(breakRange = false) {
  return ranges;
 }
 test('Android download bounds every media response and preserves bytes', async () => {
- const ranges=downloadMock(); const drive=new DriveClient(async()=> 'fake-token');
+ const ranges=downloadMock(); const drive=transfer;
  // The baseline full download must fail at the HTTP boundary.
  const output: Uint8Array[]=[];
  if ('downloadChunks' in drive) for await (const b of (drive as any).downloadChunks(remote, undefined, chunkSize)) output.push(new Uint8Array(b));
- else output.push(new Uint8Array(await drive.download(remote.id)));
+
  assert.deepEqual(Buffer.concat(output),Buffer.from(bytes)); assert.equal(ranges.length,3);
 });
 test('a server ignoring Range is rejected',async()=>{
- downloadMock(true); const drive=new DriveClient(async()=> 'fake-token');
+ downloadMock(true); const drive=transfer;
  await assert.rejects(async()=>{for await(const _ of (drive as any).downloadChunks(remote, undefined, chunkSize)) {}}, /range/i);
 });
 
 test('resumable upload recovers a lost acknowledgement without duplicating bytes', async()=>{
  const received: Uint8Array[]=[]; let stored=0; let lost=false;
  (globalThis as any).requestUrlMock=async(o:any)=>{
-  if(o.url.includes('uploadType=resumable')) return response(200,{},undefined,{location:'https://www.googleapis.com/upload/session-test'});
+  if(o.url.includes('uploadType=resumable')) return response(200,{},undefined,{location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=test'});
   const range=o.headers['Content-Range'];
   if(range.startsWith('bytes */')) return response(308,{},undefined,{range:`bytes=0-${stored-1}`});
   const match=/bytes (\d+)-(\d+)\/(\d+)/.exec(range)!;
@@ -45,7 +51,7 @@ test('resumable upload recovers a lost acknowledgement without duplicating bytes
   return stored===bytes.length?response(200,remote):response(308,{},undefined,{range:`bytes=0-${stored-1}`});
  };
  async function* source(){for(let i=0;i<bytes.length;i+=chunkSize)yield bytes.slice(i,i+chunkSize).buffer;}
- const result=await new DriveClient(async()=> 'fake-token').uploadChunks(bytes.length,source(),{id:'test'});
+ const result=await transfer.uploadChunks(bytes.length,source(),{id:'test'});
  assert.equal(result.id,'test');assert.deepEqual(Buffer.concat(received),Buffer.from(bytes));
 });
 
@@ -100,12 +106,12 @@ test('disposing a successfully installed stage is idempotent',async()=>{
  await staged.dispose();await staged.dispose();
 });
 test('recovery restores original after an interrupted replacement',async()=>{
- const {adapter,files}=makeFiles();const dir='.obsidian/plugins/gsync/transfers/transfer-test';await adapter.mkdir('.obsidian/plugins/gsync/transfers');await adapter.mkdir(dir);
+ const {adapter,files}=makeFiles();const dir='.obsidian/plugins/gsync-papao-mode/transfers/transfer-test';await adapter.mkdir('.obsidian/plugins/gsync-papao-mode/transfers');await adapter.mkdir(dir);
  await adapter.write(dir+'/journal.json',JSON.stringify({target:'note.bin',hadOriginal:true}));await adapter.write(dir+'/original','original');await adapter.write(dir+'/data','replacement');
  await files.recover();assert.equal(await adapter.read('note.bin'),'original');assert.ok(await adapter.exists(dir+'/original'));
 });
 test('recovery preserves both copies if replacement finished before cleanup',async()=>{
- const {adapter,files}=makeFiles();const dir='.obsidian/plugins/gsync/transfers/transfer-test';await adapter.mkdir('.obsidian/plugins/gsync/transfers');await adapter.mkdir(dir);
+ const {adapter,files}=makeFiles();const dir='.obsidian/plugins/gsync-papao-mode/transfers/transfer-test';await adapter.mkdir('.obsidian/plugins/gsync-papao-mode/transfers');await adapter.mkdir(dir);
  await adapter.write(dir+'/journal.json',JSON.stringify({target:'note.bin',hadOriginal:true}));await adapter.write(dir+'/original','original');await adapter.write('note.bin','replacement');
  assert.equal((await files.recover()).length,1);await files.recover();
  assert.equal(await adapter.read('note.bin'),'original');assert.equal(await adapter.read(dir+'/retained-target'),'replacement');
@@ -121,7 +127,7 @@ test('incomplete or mismatched ranges fail instead of saving corrupted data',asy
    }else if(++metadata>1 && mode==='changed-version')r.json={...remote,version:'2'};
    return r;
   };
-  await assert.rejects(async()=>{for await(const _ of new DriveClient(async()=> 'fake').downloadChunks(remote, undefined, chunkSize)){}},/range|changed/i);
+  await assert.rejects(async()=>{for await(const _ of transfer.downloadChunks(remote, undefined, chunkSize)){}},/range|changed/i);
  }
 });
 
@@ -162,24 +168,24 @@ test('conflict keeps local original and uploads separate remote copy',async()=>{
 test('upload sends only the unacknowledged suffix after a partial acknowledgement',async()=>{
  const data=bytes.slice(0,chunkSize);let requests=0;
  (globalThis as any).requestUrlMock=async(o:any)=>{
-  if(o.url.includes('uploadType='))return response(200,{},undefined,{location:'https://www.googleapis.com/upload/session-test'});
+  if(o.url.includes('uploadType='))return response(200,{},undefined,{location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=test'});
   requests++;
   if(requests===1)return response(308,{},undefined,{Range:`bytes=0-${256*1024-1}`});
   assert.equal(o.headers['Content-Range'],`bytes ${256*1024}-${chunkSize-1}/${chunkSize}`);
   assert.ok(Buffer.from(o.body).equals(Buffer.from(data.subarray(256*1024))));
   return response(200,{...remote,size:String(chunkSize)});
  };
- await new DriveClient(async()=> 'fake').uploadChunks(chunkSize,sourceOf(data),{id:'test'});assert.equal(requests,2);
+ await transfer.uploadChunks(chunkSize,sourceOf(data),{id:'test'});assert.equal(requests,2);
 });
 test('empty files have no range download and finalize a zero-byte upload',async()=>{
  let media=0;let upload=0;
  (globalThis as any).requestUrlMock=async(o:any)=>{
-  if(o.url.includes('uploadType='))return response(200,{},undefined,{location:'https://www.googleapis.com/upload/session-test'});
+  if(o.url.includes('uploadType='))return response(200,{},undefined,{location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=test'});
   if(o.method==='PUT'){upload++;assert.equal(o.headers['Content-Range'],'bytes */0');return response(200,{...remote,size:'0'});}
   if(o.url.includes('alt=media'))media++;
   return response(200,{...remote,size:'0'});
  };
- const drive=new DriveClient(async()=> 'fake');for await(const _ of drive.downloadChunks({...remote,size:'0'}))assert.fail('empty download yielded bytes');
+ const drive=transfer;for await(const _ of drive.downloadChunks({...remote,size:'0'}))assert.fail('empty download yielded bytes');
  await drive.uploadChunks(0,sourceOf(new Uint8Array(0)),{id:'test'});assert.equal(media,0);assert.equal(upload,1);
 });
 test('local change is detected before yielding the final upload block',async()=>{
@@ -194,7 +200,7 @@ test('upload failure does not record a successful local update',async()=>{
 });
 
 test('malformed journal is preserved and does not prevent other recovery',async()=>{
- const {adapter,files}=makeFiles();const root='.obsidian/plugins/gsync/transfers';const dir=root+'/transfer-bad';await adapter.mkdir(root);await adapter.mkdir(dir);await adapter.write(dir+'/journal.json','{');await adapter.write(dir+'/original','saved');
+ const {adapter,files}=makeFiles();const root='.obsidian/plugins/gsync-papao-mode/transfers';const dir=root+'/transfer-bad';await adapter.mkdir(root);await adapter.mkdir(dir);await adapter.write(dir+'/journal.json','{');await adapter.write(dir+'/original','saved');
  const warnings=await files.recover();assert.equal(warnings.length,1);assert.equal(await adapter.read(dir+'/original'),'saved');
 });
 test('install does not rename visible files and copy refreshes the vault index',async()=>{
@@ -214,7 +220,7 @@ test('failed native install retains backup and recovery restores the original',a
 });
 
 test('recovery preserves edits made between failed attempts',async()=>{
- const {adapter,files}=makeFiles();const root='.obsidian/plugins/gsync/transfers';const dir=root+'/transfer-repeat';await adapter.mkdir(root);await adapter.mkdir(dir);
+ const {adapter,files}=makeFiles();const root='.obsidian/plugins/gsync-papao-mode/transfers';const dir=root+'/transfer-repeat';await adapter.mkdir(root);await adapter.mkdir(dir);
  await adapter.write(dir+'/journal.json',JSON.stringify({target:'note.bin',hadOriginal:true}));await adapter.write(dir+'/original','original');await adapter.write('note.bin','first edit');
  const copy=adapter.copy.bind(adapter);adapter.copy=async(a,b)=>{if(a.endsWith('/original'))throw new Error('cannot restore yet');await copy(a,b);};
  await files.recover();assert.ok(files.blockedPaths.has('note.bin'));await adapter.write('note.bin','second edit');adapter.copy=copy;await files.recover();
@@ -222,7 +228,7 @@ test('recovery preserves edits made between failed attempts',async()=>{
  assert.ok(retained.includes('first edit'));assert.ok(retained.includes('second edit'));assert.equal(await adapter.read('note.bin'),'original');assert.ok(!files.blockedPaths.has('note.bin'));
 });
 test('short recovery copy keeps journal and blocks syncing the affected target',async()=>{
- const {adapter,files}=makeFiles();const root='.obsidian/plugins/gsync/transfers';const dir=root+'/transfer-short';await adapter.mkdir(root);await adapter.mkdir(dir);
+ const {adapter,files}=makeFiles();const root='.obsidian/plugins/gsync-papao-mode/transfers';const dir=root+'/transfer-short';await adapter.mkdir(root);await adapter.mkdir(dir);
  await adapter.write(dir+'/journal.json',JSON.stringify({target:'note.bin',hadOriginal:true}));await adapter.write(dir+'/original','original');await adapter.write('note.bin','partial');
  const copy=adapter.copy.bind(adapter);adapter.copy=async(a,b)=>{if(a.endsWith('/original'))await adapter.write(b,'x');else await copy(a,b);};
  await files.recover();assert.ok(await adapter.exists(dir+'/journal.json'));assert.ok(files.blockedPaths.has('note.bin'));assert.equal(await adapter.read(dir+'/original'),'original');assert.equal(await adapter.read(dir+'/retained-target'),'partial');
@@ -238,19 +244,19 @@ test('progress resets speed for a new file and labels local processing',()=>{
  p.transfer({phase:'upload',path:'b',bytes:0,total:chunkSize});assert.doesNotMatch(p.text(),/1.00 MiB\/s/);p.transfer({phase:'install',path:'b'});assert.match(p.text(),/Saving/);assert.doesNotMatch(p.text(),/MiB\/s/);
 });
 test('download progress counts bytes consumed by the caller',async()=>{
- downloadMock();const progress:number[]=[];const drive=new DriveClient(async()=> 'fake');
+ downloadMock();const progress:number[]=[];const drive=transfer;
  for await(const _ of drive.downloadChunks(remote,(n)=>progress.push(n),chunkSize)){}
  assert.deepEqual(progress,[0,chunkSize,2*chunkSize,bytes.length]);
 });
 test('upload progress counts acknowledgements instead of retransmitted bytes',async()=>{
  const progress:number[]=[];let calls=0;
  (globalThis as any).requestUrlMock=async(o:any)=>{
-  if(o.url.includes('uploadType='))return response(200,{},undefined,{location:'https://www.googleapis.com/upload/session-test'});
+  if(o.url.includes('uploadType='))return response(200,{},undefined,{location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=test'});
   calls++;
   if(calls<3)return response(308,{},undefined,{range:`bytes=0-${256*1024-1}`});
   return response(200,{...remote,size:String(chunkSize)});
  };
- await new DriveClient(async()=> 'fake').uploadChunks(chunkSize,sourceOf(bytes.slice(0,chunkSize)),{id:'test'},(n)=>progress.push(n));
+ await transfer.uploadChunks(chunkSize,sourceOf(bytes.slice(0,chunkSize)),{id:'test'},(n)=>progress.push(n));
  assert.deepEqual(progress,[0,256*1024,chunkSize]);
 });
 test('file progress clears the previous transfer and missing size never displays NaN',()=>{
@@ -271,7 +277,7 @@ for (const mib of [1,2,4,8,16]) test(`download/upload/read/stage honor ${mib} Mi
   const data=new Uint8Array(size);for(let i=0;i<size;i++)data[i]=i%251;
   const r={...remote,size:String(size)};let downloaded=0;let uploaded=0;
   (globalThis as any).requestUrlMock=async(o:any)=>{
-   if(o.url.includes('uploadType='))return response(200,{},undefined,{location:'https://www.googleapis.com/upload/test'});
+   if(o.url.includes('uploadType='))return response(200,{},undefined,{location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=test'});
    if(o.method==='PUT'){
     if(size===0){assert.equal(o.headers['Content-Range'],'bytes */0');return response(200,r);}
     const end=Math.min(size,uploaded+limit);
@@ -284,7 +290,7 @@ for (const mib of [1,2,4,8,16]) test(`download/upload/read/stage honor ${mib} Mi
    assert.equal(o.headers.Range,`bytes=${downloaded}-${end-1}`);
    const result=response(206,{},data.slice(downloaded,end).buffer,{'content-range':`bytes ${downloaded}-${end-1}/${size}`});downloaded=end;return result;
   };
-  const drive=new DriveClient(async()=> 'fake');const {adapter,files}=makeFiles();
+  const drive=transfer;const {adapter,files}=makeFiles();
   const staged=await files.stage(drive.downloadChunks(r,undefined,limit));
   assert.deepEqual(Buffer.from(adapter.files.get(staged.path)!),Buffer.from(data));assert.equal(downloaded,size);
   assert.equal(adapter.maxAppend,Math.min(limit,size));
@@ -296,7 +302,7 @@ for (const mib of [1,2,4,8,16]) test(`download/upload/read/stage honor ${mib} Mi
 test('large upload reuses original buffer then resends only the unacknowledged suffix',async()=>{
  const data=new Uint8Array(8*chunkSize);data.fill(123);let call=0;const progress:number[]=[];
  (globalThis as any).requestUrlMock=async(o:any)=>{
-  if(o.url.includes('uploadType='))return response(200,{},undefined,{location:'https://www.googleapis.com/upload/test'});
+  if(o.url.includes('uploadType='))return response(200,{},undefined,{location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=test'});
   call++;
   if(call===1){assert.equal(o.body,data.buffer);throw new Error('lost response');}
   if(call===2){assert.equal(o.headers['Content-Range'],`bytes */${data.length}`);return response(308,{},undefined,{range:`bytes=0-${2*chunkSize-1}`});}
@@ -304,7 +310,7 @@ test('large upload reuses original buffer then resends only the unacknowledged s
   assert.deepEqual(new Uint8Array(o.body),data.subarray(2*chunkSize));return response(200,{...remote,size:String(data.length)});
  };
  async function* input(){yield data.buffer;}
- await new DriveClient(async()=> 'fake').uploadChunks(data.length,input(),{id:'test'},n=>progress.push(n));
+ await transfer.uploadChunks(data.length,input(),{id:'test'},n=>progress.push(n));
  assert.equal(call,3);assert.deepEqual(progress,[0,2*chunkSize,data.length]);
 });
 test('staging rejects chunks above the absolute 16 MiB ceiling',async()=>{
@@ -327,7 +333,7 @@ test('sync passes the selected download limit to Drive',async()=>{
  try{const result=await runSync({vault:f.vault} as any,f.drive as any,{...settings,transferChunkSizeMiB:4},{},hooks);assert.deepEqual(result.errors,[]);assert.equal(limit,4*chunkSize);}finally{f.restore();}
 });
 test('unsupported byte limits are rejected before opening requests or local streams',async()=>{
- const drive=new DriveClient(async()=>{throw new Error('should not request');});const {files}=makeFiles();
+ const drive=transfer;const {files}=makeFiles();
  for(const limit of [0,3*chunkSize,32*chunkSize]){
   await assert.rejects(async()=>{for await(const _ of drive.downloadChunks(remote,undefined,limit)){}},/Unsupported/);
   await assert.rejects(()=>drive.uploadChunks(0,sourceOf(new Uint8Array()),{id:'test'},undefined,limit),/Unsupported/);
@@ -408,8 +414,18 @@ test('a local edit while reading or validating the remote checksum prevents reco
  }
 });
 test('Drive requests SHA metadata in listings and fresh file metadata',async()=>{
- (globalThis as any).requestUrlMock=async(o:any)=>{assert.ok(new URL(o.url).searchParams.get('fields')!.includes('sha256Checksum'));return response(200,o.url.includes('/files?')?{files:[]}:{...remote,sha256Checksum:sha256Of(bytes)});};
- const drive=new DriveClient(async()=> 'fake');await drive.listChildren('root');assert.equal((await drive.getFile('test')).sha256Checksum,sha256Of(bytes));
+ const folder={...remote,id:'vaultId',mimeType:FOLDER_MIME,appProperties:{gsyncPapaoVault:'1'}};
+ const item={...remote,parents:['vaultId'],sha256Checksum:sha256Of(bytes)};
+ (globalThis as any).requestUrlMock=async(o:any)=>{
+  const url=new URL(o.url);
+  assert.ok(url.searchParams.get('fields')!.includes('sha256Checksum'));
+  const meta={trashed:false,ownedByMe:true,shared:false,isAppAuthorized:true};
+  return response(200,url.searchParams.has('q')?{files:[{...item,...meta}]}:{...(url.pathname.endsWith('/vaultId')?folder:item),...meta});
+ };
+ const drive=new DriveClient(async()=> 'fake');
+ await drive.openVaultFolder('vaultId');
+ await drive.listTree('vaultId');
+ assert.equal((await drive.getFile('test')).sha256Checksum,sha256Of(bytes));
 });
 test('hashing progress has a separate label and byte percentage',()=>{
  const progress=new SyncProgress();progress.transfer({phase:'hash',path:'a.pdf',bytes:chunkSize,total:2*chunkSize});assert.match(progress.text(),/Hashing/);assert.match(progress.text(),/50%/);

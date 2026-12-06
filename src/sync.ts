@@ -1,5 +1,5 @@
 import { App, TFile, Platform } from "obsidian";
-import { DriveClient, RemoteFile, RemoteTree } from "./drive";
+import { DriveClient, pathKey, RemoteFile, RemoteTree, safePathSegment } from "./drive";
 import { GSyncSettings } from "./settings";
 import type { TransferProgress } from "./progress";
 import { AndroidFiles } from "./android-files";
@@ -34,8 +34,8 @@ export interface SyncResult {
 export interface SyncScope {
   /** Vault folder this pair covers ("" = whole vault). */
   localPrefix: string;
-  /** Drive folder path, e.g. "Obsidian/Notes" or "Shared drives/Company/Notes". */
-  remotePath: string;
+  /** ID of the vault's verified Drive folder. */
+  remoteRootId: string;
   /** Vault folders handled by other pairs, which this pair must leave alone. */
   otherPrefixes: string[];
   /** The user can only view this Drive folder: never upload or delete there. */
@@ -102,7 +102,7 @@ export async function runSync(
   settings: GSyncSettings,
   state: SyncState,
   hooks: SyncHooks,
-  scope: SyncScope = { localPrefix: "", remotePath: settings.remoteFolder, otherPrefixes: [], readOnly: false }
+  scope: SyncScope = { localPrefix: "", remoteRootId: settings.folder?.id ?? "", otherPrefixes: [], readOnly: false }
 ): Promise<SyncResult> {
   const vault = app.vault;
   const res: SyncResult = { uploaded: 0, downloaded: 0, deletedLocal: 0, deletedRemote: 0, conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [] };
@@ -117,7 +117,7 @@ export async function runSync(
   const android = Platform.isAndroidApp ? new AndroidFiles(vault.adapter, configDir) : null;
   if (android) res.warnings.push(...await android.recover());
 
-  const rootId = await drive.ensureFolderPath(scope.remotePath);
+  const rootId = scope.remoteRootId;
   const listed: RemoteTree = await drive.listTree(rootId);
   res.warnings.push(...listed.warnings);
   // Re-key the Drive listing by vault path, so the rest of the engine works in vault paths.
@@ -128,6 +128,25 @@ export async function runSync(
   const local = new Map<string, TFile>();
   for (const f of vault.getFiles()) if (inScope(f.path) && !isExcluded(f.path, rules, configDir)) local.set(f.path, f);
   const remote = tree.files;
+
+  const canonicalPaths = new Map<string, { path: string; file: boolean }>();
+  const checkPath = (path: string, file: boolean) => {
+    const segments = path.split("/");
+    if (segments.some((part) => !safePathSegment(part))) throw new Error("Unsupported character or name in a vault path: " + path);
+    segments.forEach((_part, index) => {
+      const prefix = segments.slice(0, index + 1).join("/");
+      const isFile = file && index === segments.length - 1;
+      const key = pathKey(prefix);
+      const existing = canonicalPaths.get(key);
+      if (existing && (existing.path !== prefix || existing.file !== isFile)) {
+        throw new Error("Local and Drive paths collide: " + prefix);
+      }
+      canonicalPaths.set(key, { path: prefix, file: isFile });
+    });
+  };
+  for (const path of local.keys()) checkPath(path, true);
+  for (const path of tree.folders.keys()) if (path && inScope(path) && !isExcluded(path, rules, configDir)) checkPath(path, false);
+  for (const path of remote.keys()) if (inScope(path) && !isExcluded(path, rules, configDir)) checkPath(path, true);
 
   // ---- helpers ------------------------------------------------------------
   const record = async (path: string, r: RemoteFile, expected?: Snapshot) => {
@@ -329,7 +348,7 @@ export async function runSync(
       return;
     }
     // Keep both: local wins the original name, Drive's version is saved beside it.
-    const cPath = conflictPath(path);
+    const cPath = await freeCopyPath(path, "conflict");
     hooks.transfer?.({ phase: "install", path: cPath });
     await writeLocal(cPath, rd);
     hooks.transfer?.({ phase: "upload", path: cPath });
@@ -405,7 +424,7 @@ export async function runSync(
           res.uploaded++;
         }
       } else if (!l && r) {
-        if (s && settings.propagateDeletes && rev(r) === s.remoteRev) {
+        if (s && settings.propagateDeletes && r.id === s.remoteId && rev(r) === s.remoteRev) {
           await drive.trash(r.id); // deleted here -> move to Drive trash
           delete state[path];
           res.deletedRemote++;

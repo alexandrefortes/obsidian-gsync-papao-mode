@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>GSync sign-in</title>
+<title>GSync Papão Mode sign-in</title>
 <style>
   :root { color-scheme: light dark; --bg:#fafafa; --fg:#1d1d1f; --muted:#6b6b70; --accent:#7c3aed; }
   @media (prefers-color-scheme: dark) { :root { --bg:#1b1b1f; --fg:#f2f2f4; --muted:#a0a0a8; --accent:#a78bfa; } }
@@ -23,7 +23,7 @@
   <h1 id="title">Returning to Obsidian…</h1>
   <p id="msg">If Obsidian doesn't open by itself, tap the button below.</p>
   <a id="open" class="btn" href="#">Open Obsidian</a>
-  <p><small>This page only passes Google's one-time sign-in code to the GSync plugin on your device. It stores and sends nothing anywhere else.</small></p>
+  <p><small>This page passes the Google authorization response to GSync Papão Mode. Keep the same vault active when you return to Obsidian.</small></p>
 </main>
 <script>
 (function () {
@@ -32,31 +32,17 @@
   var title = document.getElementById("title"), msg = document.getElementById("msg"), btn = document.getElementById("open");
 
   if (!code && !error) {
-    title.textContent = "GSync sign-in";
-    msg.textContent = "Nothing to do here. Start sign-in from the GSync settings in Obsidian.";
+    title.textContent = "GSync Papão Mode sign-in";
+    msg.textContent = "Start sign-in from the plugin settings in Obsidian.";
     btn.classList.add("hidden");
     return;
   }
 
-  // The vault name is carried in the state after "~" (base64url) so the right vault opens.
-  var vault = "";
-  var i = state.indexOf("~");
-  if (i >= 0) {
-    try {
-      var b = state.slice(i + 1).replace(/-/g, "+").replace(/_/g, "/");
-      while (b.length % 4) b += "=";
-      var bin = atob(b), bytes = new Uint8Array(bin.length);
-      for (var k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
-      vault = new TextDecoder().decode(bytes);
-    } catch (e) { vault = ""; }
-  }
-
   var parts = [];
-  if (vault) parts.push("vault=" + encodeURIComponent(vault));
   if (code) parts.push("code=" + encodeURIComponent(code));
   if (state) parts.push("state=" + encodeURIComponent(state));
   if (error) parts.push("error=" + encodeURIComponent(error));
-  var url = "obsidian://gsync-auth?" + parts.join("&");
+  var url = "obsidian://gsync-papao-auth?" + parts.join("&");
 
   btn.href = url;
   if (error) {

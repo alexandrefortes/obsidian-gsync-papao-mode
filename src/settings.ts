@@ -1,55 +1,80 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type GSyncPlugin from "./main";
-import { DEFAULT_REDIRECT } from "./auth";
+import { validDriveId } from "./drive";
 import { DEFAULT_TRANSFER_CHUNK_MIB, normalizeTransferChunkSizeMiB, TRANSFER_CHUNK_OPTIONS_MIB } from "./transfer-settings";
-import { ConfigSyncSettings, DEFAULT_CONFIG_SYNC } from "./config-sync";
-import { isSharedDrivePath } from "./drive";
+import { type ConfigSyncSettings, DEFAULT_CONFIG_SYNC } from "./config-sync";
 
-/** An extra vault folder synced with its own Drive folder. */
+export interface FolderBinding {
+  id: string;
+  clientId: string;
+  accountId: string;
+}
+
 export interface FolderPair {
   id: string;
-  /** Vault folder, e.g. "Work". */
   local: string;
-  /** Drive folder, e.g. "Company/Notes" or "Shared drives/Company/Notes". */
   remote: string;
 }
 
-export const cleanPath = (v: string) => v.trim().replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^\/+|\/+$/g, "");
-
-const DONATE_URL = "https://www.paypal.com/donate/?hosted_button_id=N8NVQRB353E2G";
-
 export interface GSyncSettings {
   clientId: string;
-  clientSecret: string;
-  refreshToken: string;
   redirectUri: string;
-  remoteFolder: string;
+  folder: FolderBinding | null;
   autoSyncMinutes: number;
   syncOnStartup: boolean;
   propagateDeletes: boolean;
   excludes: string;
   maxFileSizeMB: number;
   transferChunkSizeMiB: number;
-  /** Extra vault folders, each synced with its own Drive folder. */
   pairs: FolderPair[];
   configSync: ConfigSyncSettings;
 }
 
 export const DEFAULT_SETTINGS: GSyncSettings = {
   clientId: "",
-  clientSecret: "",
-  refreshToken: "",
-  redirectUri: DEFAULT_REDIRECT,
-  remoteFolder: "",
-  autoSyncMinutes: 10,
-  syncOnStartup: true,
-  propagateDeletes: true,
-  excludes: "# One rule per line. Hidden files/folders and the vault config folder are always skipped.\n# Examples:  Templates/   *.tmp   desktop.ini\ndesktop.ini\nThumbs.db\n",
+  redirectUri: "",
+  folder: null,
+  autoSyncMinutes: 0,
+  syncOnStartup: false,
+  propagateDeletes: false,
+  excludes: "# One rule per line. Hidden files and folders are skipped.\ndesktop.ini\nThumbs.db\n",
   maxFileSizeMB: 25,
   transferChunkSizeMiB: DEFAULT_TRANSFER_CHUNK_MIB,
   pairs: [],
-  configSync: { ...DEFAULT_CONFIG_SYNC },
+  configSync: DEFAULT_CONFIG_SYNC,
 };
+
+/** Explicit allowlist for both loading and writing vault data. */
+export function safeSettings(input: Partial<GSyncSettings> = {}): GSyncSettings {
+  const { folder } = input;
+  const config = input.configSync;
+  const whole = (n: unknown, fallback: number) =>
+    typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : fallback;
+  return {
+    clientId: typeof input.clientId === "string" ? input.clientId : "",
+    redirectUri: typeof input.redirectUri === "string" ? input.redirectUri : "",
+    folder: folder && validDriveId(folder.id) && typeof folder.clientId === "string" && folder.clientId &&
+      typeof folder.accountId === "string" && folder.accountId ?
+      { id: folder.id, clientId: folder.clientId, accountId: folder.accountId } : null,
+    autoSyncMinutes: whole(input.autoSyncMinutes, DEFAULT_SETTINGS.autoSyncMinutes),
+    syncOnStartup: input.syncOnStartup === true,
+    propagateDeletes: input.propagateDeletes === true,
+    excludes: typeof input.excludes === "string" ? input.excludes : DEFAULT_SETTINGS.excludes,
+    maxFileSizeMB: whole(input.maxFileSizeMB, DEFAULT_SETTINGS.maxFileSizeMB),
+    transferChunkSizeMiB: normalizeTransferChunkSizeMiB(input.transferChunkSizeMiB),
+    pairs: Array.isArray(input.pairs) ? input.pairs.filter((p) =>
+      p && /^[a-f\d-]{36}$/i.test(p.id) && typeof p.local === "string" && typeof p.remote === "string")
+      .map(({ id, local, remote }) => ({ id, local, remote })) : [],
+    configSync: {
+      enabled: config?.enabled === true,
+      core: config?.core !== false,
+      appearance: config?.appearance !== false,
+      pluginList: config?.pluginList !== false,
+      plugins: config?.plugins !== false,
+      excludedPlugins: typeof config?.excludedPlugins === "string" ? config.excludedPlugins : "",
+    },
+  };
+}
 
 export class GSyncSettingTab extends PluginSettingTab {
   constructor(app: App, private plugin: GSyncPlugin) {
@@ -60,321 +85,169 @@ export class GSyncSettingTab extends PluginSettingTab {
     this.refresh();
   }
 
-  /** Rebuilds the settings UI (also called after sign-in completes). */
   refresh(): void {
     const { containerEl } = this;
     const s = this.plugin.settings;
     containerEl.empty();
     void this.plugin.prepareSignInLink();
 
+    const perform = async (act: () => void | Promise<void>, rebuild = false) => {
+      try {
+        await act();
+        if (rebuild) this.refresh();
+      } catch (error) {
+        new Notice((error as Error).message, 12000);
+      }
+    };
+
     new Setting(containerEl).setName("Google account").setHeading();
+    new Setting(containerEl).setName("OAuth client ID").addText((field) =>
+      field.setValue(s.clientId).onChange((value) =>
+        perform(() => this.plugin.setOAuthSetting("clientId", value.trim()))));
 
-    new Setting(containerEl)
-      .setName("OAuth client ID")
-      .setDesc("From Google Cloud Console: Credentials, OAuth client ID (type: Web application).")
-      .addText((t) =>
-        t.setValue(s.clientId).onChange(async (v) => {
-          s.clientId = v.trim();
-          await this.plugin.saveAll();
-          void this.plugin.prepareSignInLink();
-        })
-      );
-
-    new Setting(containerEl).setName("OAuth client secret").addText((t) => {
-      t.inputEl.type = "password";
-      t.setValue(s.clientSecret).onChange(async (v) => {
-        s.clientSecret = v.trim();
-        await this.plugin.saveAll();
-      });
-    });
-
-    const status = new Setting(containerEl)
-      .setName("Status")
-      .setDesc(s.refreshToken ? "Signed in." : "Not signed in.");
-
-    status.addButton((b) =>
-      b
-        .setButtonText(s.refreshToken ? "Sign in again" : "Sign in with Google")
-        .setCta()
-        .onClick(() => {
-          if (!s.clientId || !s.clientSecret) {
-            new Notice("Enter the client ID and secret first.");
-            return;
-          }
-          this.plugin.startSignIn();
-        })
-    );
-
-    if (s.refreshToken) {
-      status.addButton((b) =>
-        b.setButtonText("Copy refresh token").onClick(async () => {
-          await navigator.clipboard.writeText(s.refreshToken);
-          new Notice("Refresh token copied. Keep it private.");
-        })
-      );
-      status.addButton((b) =>
-        b.setButtonText("Sign out").onClick(async () => {
-          s.refreshToken = "";
-          this.plugin.setAccessToken("", 0);
-          await this.plugin.saveAll();
-          this.refresh();
-        })
-      );
-    }
-
-    new Setting(containerEl)
-      .setName("Refresh token (manual)")
-      .setDesc("Optional. Paste a token from another device instead of signing in here.")
-      .addText((t) => {
-        t.inputEl.type = "password";
-        t.setValue(s.refreshToken).onChange(async (v) => {
-          s.refreshToken = v.trim();
-          this.plugin.setAccessToken("", 0);
-          await this.plugin.saveAll();
-        });
+    new Setting(containerEl).setName("OAuth client secret")
+      .setDesc("Saved in Obsidian SecretStorage on this device.")
+      .addText((field) => {
+        field.inputEl.type = "password";
+        field.setValue(this.plugin.clientSecret).onChange((value) =>
+          perform(() => this.plugin.setClientSecret(value.trim())));
       });
 
-    new Setting(containerEl)
-      .setName("Sign-in redirect page")
-      .setDesc("Must exactly match an authorized redirect URI on your OAuth client. Leave the default unless you host your own copy of callback.html.")
-      .addText((t) =>
-        t.setValue(s.redirectUri).onChange(async (v) => {
-          s.redirectUri = v.trim() || DEFAULT_REDIRECT;
-          await this.plugin.saveAll();
-          void this.plugin.prepareSignInLink();
-        })
-      );
+    new Setting(containerEl).setName("HTTPS callback URL")
+      .setDesc("Your hosted copy of callback.html. Register the exact URL in Google Cloud.")
+      .addText((field) => field.setValue(s.redirectUri).onChange((value) =>
+        perform(() => this.plugin.setOAuthSetting("redirectUri", value.trim()))));
 
-    new Setting(containerEl).setName("Sync").setHeading();
-
-    new Setting(containerEl)
-      .setName("Sync now")
-      .setDesc("Also available from the ribbon icon and the command palette (\"GSync: Sync now\").")
-      .addButton((b) =>
-        b
-          .setButtonText("Sync now")
-          .setCta()
-          .onClick(async () => {
-            b.setDisabled(true).setButtonText("Syncing…");
-            try {
-              await this.plugin.sync(false);
-            } finally {
-              b.setDisabled(false).setButtonText("Sync now");
-            }
-          })
-      );
-
-    const main = new Setting(containerEl)
-      .setName("Google Drive folder")
-      .setDesc(this.folderDesc('Whole vault. Path under "My Drive", e.g. Obsidian/Notes. Created if it does not exist.', "main", s.remoteFolder))
-      .addText((t) =>
-        t.setValue(s.remoteFolder).onChange(async (v) => {
-          const next = cleanPath(v);
-          if (next !== s.remoteFolder) this.plugin.state = {}; // new target -> fresh comparison
-          s.remoteFolder = next;
-          await this.plugin.saveAll();
-        })
-      );
-    this.addAccessButton(main, s.remoteFolder);
-
-    new Setting(containerEl).setName("More folders").setHeading();
-    new Setting(containerEl).setDesc(
-      'Sync a vault folder with a different Drive folder, e.g. vault "Work" with a folder your team shares. ' +
-        "The whole-vault folder above leaves these vault folders alone. " +
-        'Folders in Shared Drives ("Shared drives/<drive name>/<folder>") need the GSync Teams add-on.'
-    );
-    for (const pair of s.pairs) {
-      const row = new Setting(containerEl)
-        .setName(pair.local ? `Vault folder: ${pair.local}` : "New folder pair")
-        .setDesc(this.folderDesc("", pair.id, pair.remote))
-        .addText((t) =>
-          t.setPlaceholder("Vault folder, e.g. Work").setValue(pair.local).onChange(async (v) => {
-            const next = cleanPath(v);
-            if (next !== pair.local) delete this.plugin.pairStates[pair.id];
-            pair.local = next;
-            await this.plugin.saveAll();
-          })
-        )
-        .addText((t) =>
-          t.setPlaceholder("Drive folder").setValue(pair.remote).onChange(async (v) => {
-            const next = cleanPath(v);
-            if (next !== pair.remote) delete this.plugin.pairStates[pair.id];
-            pair.remote = next;
-            await this.plugin.saveAll();
-          })
-        );
-      this.addAccessButton(row, pair.remote);
-      row.addExtraButton((b) =>
-        b.setIcon("trash").setTooltip("Stop syncing this folder (no files are deleted)").onClick(async () => {
-          s.pairs = s.pairs.filter((p) => p !== pair);
-          delete this.plugin.pairStates[pair.id];
-          await this.plugin.saveAll();
-          this.refresh();
-        })
-      );
+    const login = new Setting(containerEl);
+    const signedIn = this.plugin.isSignedIn();
+    login.setName(signedIn ? "Signed in with drive.file" : "Sign in to Google Drive");
+    login.addButton((button) =>
+      button.setButtonText(signedIn ? "Sign in again" : "Sign in with Google")
+        .setCta().onClick(() => { void perform(() => this.plugin.startSignIn()); }));
+    if (signedIn) {
+      login.addButton((button) =>
+        button.setButtonText("Sign out on this device").onClick(() =>
+          perform(() => this.plugin.signOut(), true)));
     }
-    new Setting(containerEl).addButton((b) =>
-      b.setButtonText("Add a folder").onClick(async () => {
-        s.pairs.push({ id: crypto.randomUUID(), local: "", remote: "" });
-        await this.plugin.saveAll();
-        this.refresh();
-      })
-    );
 
-    new Setting(containerEl)
-      .setName("Auto-sync every (minutes)")
-      .setDesc("0 turns auto-sync off.")
-      .addText((t) =>
-        t.setValue(String(s.autoSyncMinutes)).onChange(async (v) => {
-          const n = Math.max(0, parseInt(v, 10) || 0);
-          s.autoSyncMinutes = n;
-          await this.plugin.saveAll();
+    new Setting(containerEl).setName("Vault folder").setHeading();
+    const folder = s.folder;
+    if (folder) {
+      new Setting(containerEl).setName("Connected Drive folder")
+        .setDesc(folder.id)
+        .addButton((button) => button.setButtonText("Copy folder ID").onClick(() =>
+          perform(async () => {
+            await navigator.clipboard.writeText(folder.id);
+            new Notice("Drive folder ID copied.");
+          })))
+        .addButton((button) => button.setButtonText("Disconnect folder").onClick(() =>
+          perform(() => this.plugin.disconnectFolder(), true)));
+    } else {
+      let folderName = this.app.vault.getName();
+      new Setting(containerEl).setName("Create a private folder")
+        .setDesc("Create a folder in My Drive on the first device.")
+        .addText((field) => field.setValue(folderName).onChange((value) => { folderName = value; }))
+        .addButton((button) => button.setButtonText("Create").onClick(() =>
+          perform(() => this.plugin.connectFolder(folderName.trim(), true), true)));
+
+      let folderId = "";
+      new Setting(containerEl).setName("Connect another device")
+        .setDesc("Paste the folder ID shown on the first device. Use the same Google account and OAuth client.")
+        .addText((field) => field.setPlaceholder("Drive folder ID").onChange((value) => { folderId = value; }))
+        .addButton((button) => button.setButtonText("Connect").onClick(() =>
+          perform(() => this.plugin.connectFolder(folderId.trim(), false), true)));
+    }
+
+    new Setting(containerEl).setName("Synchronization").setHeading();
+    new Setting(containerEl).setName("Sync now")
+      .addButton((button) => button.setButtonText("Sync now").setCta().onClick(async () => {
+        button.setDisabled(true).setButtonText("Syncing…");
+        try { await this.plugin.sync(false); }
+        finally { button.setDisabled(false).setButtonText("Sync now"); }
+      }));
+
+    new Setting(containerEl).setName("Auto-sync every (minutes)").setDesc("0 turns auto-sync off.")
+      .addText((field) => field.setValue(String(s.autoSyncMinutes)).onChange((value) =>
+        perform(async () => {
+          s.autoSyncMinutes = Math.max(0, parseInt(value, 10) || 0);
           this.plugin.scheduleAutoSync();
-        })
-      );
-
-    new Setting(containerEl).setName("Sync when Obsidian starts").addToggle((t) =>
-      t.setValue(s.syncOnStartup).onChange(async (v) => {
-        s.syncOnStartup = v;
-        await this.plugin.saveAll();
-      })
-    );
-
-    new Setting(containerEl)
-      .setName("Sync deletions")
-      .setDesc("Deleting a note on one side moves it to the trash on the other (Drive trash / Obsidian trash). Off = deleted files come back on next sync.")
-      .addToggle((t) =>
-        t.setValue(s.propagateDeletes).onChange(async (v) => {
-          s.propagateDeletes = v;
           await this.plugin.saveAll();
-        })
-      );
+        })));
 
-    new Setting(containerEl)
-      .setName("Max file size (MB)")
-      .setDesc("Larger files are skipped (listed in the sync notice). Keeps phones from running out of memory. 0 = no limit.")
-      .addText((t) =>
-        t.setValue(String(s.maxFileSizeMB)).onChange(async (v) => {
-          s.maxFileSizeMB = Math.max(0, parseInt(v, 10) || 0);
-          await this.plugin.saveAll();
-        })
-      );
+    new Setting(containerEl).setName("Sync when Obsidian starts")
+      .addToggle((toggle) => toggle.setValue(s.syncOnStartup).onChange((value) =>
+        perform(async () => { s.syncOnStartup = value; await this.plugin.saveAll(); })));
 
-    new Setting(containerEl)
-      .setName("Transfer chunk size (MiB)")
-      .setDesc("Android downloads and uploads. Larger blocks reduce requests but use more memory. Applies to the next file transfer; smaller files use a single block.")
+    new Setting(containerEl).setName("Sync deletions")
+      .setDesc("Use a verified backup before enabling. Removals on one device can propagate to the other.")
+      .addToggle((toggle) => toggle.setValue(s.propagateDeletes).onChange((value) =>
+        perform(async () => { s.propagateDeletes = value; await this.plugin.saveAll(); })));
+
+    new Setting(containerEl).setName("Max file size (MB)").setDesc("0 removes the configured size limit.")
+      .addText((field) => field.setValue(String(s.maxFileSizeMB)).onChange((value) =>
+        perform(async () => { s.maxFileSizeMB = Math.max(0, parseInt(value, 10) || 0); await this.plugin.saveAll(); })));
+
+    new Setting(containerEl).setName("Transfer chunk size (MiB)").setDesc("Applies to Android file transfers.")
       .addDropdown((dropdown) => {
         for (const size of TRANSFER_CHUNK_OPTIONS_MIB) dropdown.addOption(String(size), String(size));
-        dropdown.setValue(String(normalizeTransferChunkSizeMiB(s.transferChunkSizeMiB))).onChange(async (value) => {
-          s.transferChunkSizeMiB = normalizeTransferChunkSizeMiB(Number(value));
-          await this.plugin.saveAll();
-        });
-      });
-
-    new Setting(containerEl)
-      .setName("Exclude")
-      .setDesc("Folder/ prefixes, *.ext patterns, or exact file names.")
-      .addTextArea((t) => {
-        t.inputEl.rows = 6;
-        t.setValue(s.excludes).onChange(async (v) => {
-          s.excludes = v;
-          await this.plugin.saveAll();
-        });
-      });
-
-    new Setting(containerEl)
-      .setName("Reset sync state")
-      .setDesc("Forgets what was synced. Next sync compares every file by content; nothing is deleted.")
-      .addButton((b) =>
-        b.setButtonText("Reset").onClick(async () => {
-          this.plugin.state = {};
-          this.plugin.pairStates = {};
-          this.plugin.configState = {};
-          await this.plugin.saveAll();
-          new Notice("Sync state reset.");
-        })
-      );
-
-    this.settingsSyncSection(containerEl);
-
-    new Setting(containerEl).setName("Support").setHeading();
-
-    new Setting(containerEl)
-      .setName("Support GSync")
-      .setDesc("GSync is free and open source. If it saves you a subscription, you can chip in to support development.")
-      .addButton((b) =>
-        b.setButtonText("Donate via PayPal").onClick(() => {
-          window.open(DONATE_URL);
-        })
-      );
-  }
-
-  /** Description for a folder row, including this device's access from the last sync. */
-  private folderDesc(text: string, pairId: string, remote: string): DocumentFragment {
-    const frag = createFragment();
-    if (text) frag.appendText(text);
-    const access = this.plugin.access.get(pairId);
-    const notes: string[] = [];
-    if (access && !access.canEdit) notes.push("View only: Drive changes download here; edits on this device stay local.");
-    if (isSharedDrivePath(remote) && !this.plugin.isTeams()) notes.push("Folders in Shared Drives need the GSync Teams add-on.");
-    for (const n of notes) {
-      if (frag.childNodes.length) frag.createEl("br");
-      frag.appendText(n);
-    }
-    return frag;
-  }
-
-  /** The GSync Teams add-on adds a "manage access" button to each folder. */
-  private addAccessButton(setting: Setting, remote: string) {
-    const teams = this.plugin.teams;
-    if (!teams || !remote) return;
-    setting.addExtraButton((b) =>
-      b.setIcon("users").setTooltip("Manage who can access this Drive folder (GSync Teams)").onClick(() => teams.manageAccess(remote))
-    );
-  }
-
-  private settingsSyncSection(containerEl: HTMLElement) {
-    const c = this.plugin.settings.configSync;
-    new Setting(containerEl).setName("Plugins and preferences").setHeading();
-    new Setting(containerEl)
-      .setName("Sync settings and plugins")
-      .setDesc(
-        "Keeps Obsidian settings, themes and community plugins the same on every device, using the " +
-          "vault's config folder inside the whole-vault Drive folder. The first time you turn this on, " +
-          "this device takes the settings already in Drive. GSync's own settings and each device's window " +
-          "layout are never synced. Restart Obsidian after changes arrive."
-      )
-      .addToggle((t) =>
-        t.setValue(c.enabled).onChange(async (v) => {
-          c.enabled = v;
-          await this.plugin.saveAll();
-          this.refresh();
-        })
-      );
-    if (!c.enabled) return;
-    const toggle = (key: "core" | "appearance" | "pluginList" | "plugins", name: string, desc: string) =>
-      new Setting(containerEl)
-        .setName(name)
-        .setDesc(desc)
-        .addToggle((t) =>
-          t.setValue(c[key]).onChange(async (v) => {
-            c[key] = v;
+        dropdown.setValue(String(s.transferChunkSizeMiB)).onChange((value) =>
+          perform(async () => {
+            s.transferChunkSizeMiB = normalizeTransferChunkSizeMiB(Number(value));
             await this.plugin.saveAll();
-          })
-        );
-    toggle("core", "Core settings and hotkeys", "Editor, files and links, hotkeys, core plugins and their options.");
-    toggle("appearance", "Appearance", "Theme choice, installed themes and CSS snippets.");
-    toggle("pluginList", "Enabled plugins list", "Which community plugins are turned on.");
-    toggle("plugins", "Installed plugins", "Community plugins and their settings.");
-    new Setting(containerEl)
-      .setName("Keep these plugins separate")
-      .setDesc("One plugin folder name per line (as in the config folder's plugins/ folder). These plugins, and whether they're turned on, stay separate on each device.")
-      .addTextArea((t) => {
-        t.inputEl.rows = 4;
-        t.setPlaceholder("One per line, e.g. obsidian-git").setValue(c.excludedPlugins).onChange(async (v) => {
-          c.excludedPlugins = v;
-          await this.plugin.saveAll();
-        });
+          }));
       });
+
+    new Setting(containerEl).setName("Exclude").setDesc("Folder prefixes, *.ext patterns, or exact file names.")
+      .addTextArea((field) => {
+        field.inputEl.rows = 6;
+        field.setValue(s.excludes).onChange((value) =>
+          perform(async () => { s.excludes = value; await this.plugin.saveAll(); }));
+      });
+
+    new Setting(containerEl).setName("Reset sync history")
+      .setDesc("Compares files again on the next sync.")
+      .addButton((button) => button.setButtonText("Reset").onClick(() =>
+        perform(() => this.plugin.resetHistory())));
+
+    new Setting(containerEl).setName("Extra folder pairs").setHeading()
+      .setDesc("Each pair uses a separate subfolder inside the linked vault folder.");
+    for (const pair of s.pairs) {
+      new Setting(containerEl).setName("Extra folder pair")
+        .addText((field) => field.setPlaceholder("Vault folder").setValue(pair.local).onChange((value) =>
+          perform(() => this.plugin.editPair(pair, "local", value.trim()))))
+        .addText((field) => field.setPlaceholder("Relative Drive folder").setValue(pair.remote).onChange((value) =>
+          perform(() => this.plugin.editPair(pair, "remote", value.trim()))))
+        .addButton((button) => button.setButtonText("Remove").onClick(() =>
+          perform(() => this.plugin.removePair(pair), true)));
+    }
+    new Setting(containerEl).addButton((button) => button.setButtonText("Add folder pair").onClick(() =>
+      perform(() => this.plugin.addPair(), true)));
+
+    const config = s.configSync;
+    new Setting(containerEl).setName("Sync settings and plugins")
+      .setDesc("Optional. The private Drive copy may include plugin code and settings containing keys. Enable only if you trust every device connected to this folder.")
+      .addToggle((toggle) => toggle.setValue(config.enabled).onChange((value) =>
+        perform(async () => { config.enabled = value; await this.plugin.saveAll(); }, true)));
+    if (config.enabled) {
+      const category = (label: string, key: "core" | "appearance" | "pluginList" | "plugins") => {
+        new Setting(containerEl).setName(label).addToggle((toggle) =>
+          toggle.setValue(config[key]).onChange((value) =>
+            perform(async () => { config[key] = value; await this.plugin.saveAll(); })));
+      };
+      category("Core settings and hotkeys", "core");
+      category("Appearance", "appearance");
+      category("Enabled plugins list", "pluginList");
+      category("Installed plugins", "plugins");
+      new Setting(containerEl).setName("Keep these plugins separate")
+        .setDesc("One plugin directory name per line.")
+        .addTextArea((field) => field.setValue(config.excludedPlugins).onChange((value) =>
+          perform(async () => { config.excludedPlugins = value; await this.plugin.saveAll(); })));
+    }
+
+    new Setting(containerEl).setName("Original GSync")
+      .setDesc("GSync Papão Mode builds on Dmitry Goncharenko's GSync.")
+      .addButton((button) => button.setButtonText("Upstream project").onClick(() => {
+        window.open("https://github.com/dg0988/ObsidianGSync");
+      }));
   }
 }

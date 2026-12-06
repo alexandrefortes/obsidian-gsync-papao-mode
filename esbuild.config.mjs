@@ -1,7 +1,9 @@
 import esbuild from "esbuild";
 import { builtinModules } from "module";
+import { readFileSync } from "node:fs";
 
 const prod = process.argv[2] === "production";
+const license = readFileSync(new URL("./LICENSE", import.meta.url), "utf8").trim();
 
 const ctx = await esbuild.context({
   entryPoints: ["src/main.ts"],
@@ -12,6 +14,7 @@ const ctx = await esbuild.context({
   logLevel: "info",
   sourcemap: prod ? false : "inline",
   treeShaking: true,
+  banner: { js: "/*!\n" + license + "\n*/" },
   outfile: "main.js",
 });
 
