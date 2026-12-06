@@ -13,11 +13,11 @@ const mock = (fn: (options: any) => unknown) => {
   (globalThis as any).requestUrlMock = async (options: any) => fn(options);
 };
 
-test("Google consent requests only drive.file and carries opaque state", async () => {
+test("Google consent requests Drive access and carries opaque state", async () => {
   const { pending, url } = await prepareSignIn("fixture-client", redirect);
   const consent = new URL(url);
   assert.equal(consent.origin, "https://accounts.google.com");
-  assert.equal(consent.searchParams.get("scope"), SCOPE);
+  assert.equal(consent.searchParams.get("scope"), "https://www.googleapis.com/auth/drive");
   assert.equal(consent.searchParams.get("include_granted_scopes"), "false");
   assert.equal(consent.searchParams.get("code_challenge_method"), "S256");
   assert.equal(consent.searchParams.get("state"), pending.state);
@@ -37,11 +37,11 @@ test("the code exchange accepts only the required grant and refresh carries its 
   });
   assert.equal((await exchange()).refreshToken, "refresh");
   mock(() => ok(result));
-  await assert.rejects(exchange(), /only drive.file/);
+  await assert.rejects(exchange(), /required Drive scope/);
   assert.equal((await refresh()).accessToken, "access");
-  mock(() => ok({ ...result, scope: "https://www.googleapis.com/auth/drive" }));
-  await assert.rejects(exchange(), /only drive.file/);
-  await assert.rejects(refresh(), /only drive.file/);
+  mock(() => ok({ ...result, scope: "https://www.googleapis.com/auth/drive.file" }));
+  await assert.rejects(exchange(), /required Drive scope/);
+  await assert.rejects(refresh(), /required Drive scope/);
 });
 
 test("credentials survive reload only through SecretStorage and are bound to their client", async () => {
@@ -74,10 +74,19 @@ test("credentials survive reload only through SecretStorage and are bound to the
   assert.equal(first.pending, null);
 });
 
-const fields = { ownedByMe: true, shared: false, trashed: false, isAppAuthorized: true, modifiedTime: "" };
-const vault = { ...fields, id: "vaultFolder", name: "Vault", mimeType: FOLDER_MIME, appProperties: { gsyncPapaoVault: "1" } };
-const subfolder = { ...fields, id: "childFolder", name: "Notes", mimeType: FOLDER_MIME, parents: [vault.id] };
-const note = { ...fields, id: "noteId", name: "Note.md", mimeType: "text/markdown", parents: [subfolder.id] };
+const fields = { trashed: false, modifiedTime: "", isAppAuthorized: false };
+const folderPermissions = { canListChildren: true, canAddChildren: true };
+const vault = {
+  ...fields, id: "vaultFolder", name: "Vault", mimeType: FOLDER_MIME, ownedByMe: true,
+  parents: ["myDriveRoot"], capabilities: folderPermissions,
+};
+const subfolder = {
+  ...fields, id: "childFolder", name: "Notes", mimeType: FOLDER_MIME, parents: [vault.id], capabilities: folderPermissions,
+};
+const note = {
+  ...fields, id: "noteId", name: "Note.md", mimeType: "text/markdown", parents: [subfolder.id], ownedByMe: false,
+  capabilities: { canDownload: true, canModifyContent: true, canTrash: true },
+};
 
 function driveFixture() {
   const requests: { path: string; method: string; search: string }[] = [];
@@ -95,10 +104,10 @@ function driveFixture() {
     }
     if (method === "POST" && target.pathname === "/drive/v3/files") {
       const folder = JSON.parse(body);
-      assert.equal(folder.appProperties.gsyncPapaoVault, "1");
-      assert.equal(folder.parents, undefined, "explicit onboarding creates the new root");
+      assert.deepEqual(folder, { name: "Vault", mimeType: FOLDER_MIME });
       return ok({ id: vault.id });
     }
+    if (method === "POST" && target.pathname.startsWith("/upload/")) return ok({ ...note, id: "uploadedFromAndroid" });
     if (method === "PATCH" && target.pathname.startsWith("/upload/")) return ok(note);
     const id = target.pathname.split("/").pop()!;
     return ok(items.get(id));
@@ -106,14 +115,19 @@ function driveFixture() {
   return { drive, items, requests };
 }
 
-test("the pinned root allows private app-created notes and rejects requests for unrelated IDs", async () => {
-  const { drive, requests } = driveFixture();
+test("an existing vault accepts files and empty folders created outside the app and restricts sync to its tree", async () => {
+  const { drive, requests, items } = driveFixture();
   assert.equal(await drive.accountId(), "my-account");
-  assert.equal(await drive.createVaultFolder("Vault"), vault.id);
+  items.set("driveWebNote", { ...note, id: "driveWebNote", name: "From Drive.md", parents: [vault.id] });
+  items.set("empty", { ...subfolder, id: "empty", name: "Empty" });
   await drive.openVaultFolder(vault.id);
   const listed = await drive.listTree(vault.id);
-  assert.deepEqual([...listed.files.keys()], ["Notes/Note.md"]);
+  assert.deepEqual([...listed.files.keys()], ["From Drive.md", "Notes/Note.md"]);
+  assert.equal(listed.folders.get("Empty"), "empty");
+  await drive.download(note.id);
+  assert.ok(requests.some(({ search }) => search === "?alt=media"));
   assert.equal((await drive.updateFile(note.id, new ArrayBuffer(0))).id, note.id);
+  assert.equal((await drive.createFile("New.md", subfolder.id, new ArrayBuffer(0))).id, "uploadedFromAndroid");
   const before = requests.length;
   await assert.rejects(drive.download("unrelatedFile"), /outside/);
   await assert.rejects(drive.trash("unrelatedFile"), /outside/);
@@ -121,16 +135,41 @@ test("the pinned root allows private app-created notes and rejects requests for 
   assert.equal(requests.length, before);
 });
 
-test("a shared or unmarked folder cannot become the vault root", async () => {
+test("creating a new vault folder does not require a private app marker", async () => {
+  const { drive } = driveFixture();
+  assert.equal(await drive.createVaultFolder("Vault"), vault.id);
+});
+
+test("the linked root must be an owned, writable folder below the My Drive root", async () => {
   const { drive, items, requests } = driveFixture();
-  items.set(vault.id, { ...vault, shared: true });
-  await assert.rejects(drive.openVaultFolder(vault.id), /must be private/);
-  items.set(vault.id, { ...vault, appProperties: {} });
-  await assert.rejects(drive.openVaultFolder(vault.id), /created by/);
+  for (const invalid of [
+    { ...vault, ownedByMe: false },
+    { ...vault, parents: [] },
+    { ...vault, capabilities: { ...folderPermissions, canAddChildren: false } },
+    { ...vault, mimeType: "text/plain" },
+  ]) {
+    items.set(vault.id, invalid);
+    await assert.rejects(drive.openVaultFolder(vault.id), /Choose a folder you own in My Drive/);
+  }
   const before = requests.length;
   await assert.rejects(drive.openVaultFolder("root"), /specific Drive/);
   await assert.rejects(drive.listTree(vault.id), /outside/);
   assert.equal(requests.length, before);
+});
+
+test("files inside the linked vault require the Drive permission for each operation", async () => {
+  const { drive, items, requests } = driveFixture();
+  await drive.openVaultFolder(vault.id);
+  await drive.listTree(vault.id);
+  items.set(note.id, {
+    ...note, capabilities: { canDownload: false, canModifyContent: false, canTrash: false },
+  });
+  items.set(subfolder.id, { ...subfolder, capabilities: { ...folderPermissions, canAddChildren: false } });
+  await assert.rejects(drive.download(note.id), /does not permit/);
+  await assert.rejects(drive.updateFile(note.id, new ArrayBuffer(0)), /does not permit/);
+  await assert.rejects(drive.trash(note.id), /does not permit/);
+  await assert.rejects(drive.createFile("New.md", subfolder.id, new ArrayBuffer(0)), /does not permit/);
+  assert.ok(!requests.some(({ method, search }) => method !== "GET" || search === "?alt=media"));
 });
 
 test("movement of an ancestor stops the next note write or delete", async () => {
@@ -144,12 +183,53 @@ test("movement of an ancestor stops the next note write or delete", async () => 
 });
 
 test("folder listing rejects ambiguous names and unsupported local path components", async () => {
-  const { drive, items } = driveFixture();
+  const { drive, items, requests } = driveFixture();
   await drive.openVaultFolder(vault.id);
-  items.set("anotherNote", { ...note, id: "anotherNote", name: "note.md" });
-  await assert.rejects(drive.listTree(vault.id), /ambiguous vault path/);
+  for (const name of ["note.md", "Note.md"]) {
+    items.set("anotherNote", { ...note, id: "anotherNote", name });
+    await assert.rejects(drive.listTree(vault.id), (err: Error) =>
+      err.message.includes(`Conflicting Drive names in Notes: "Note.md" and "${name}"`));
+  }
+  items.set("anotherNote", { ...note, id: "anotherNote", name: "bad/name.md" });
+  await assert.rejects(drive.listTree(vault.id), /Unsupported Drive name "bad\/name.md" in Notes/);
+  items.set("anotherNote", { ...note });
+  await assert.rejects(drive.listTree(vault.id), /same item twice at Notes\/Note.md/);
+  assert.ok(requests.every(({ method }) => method === "GET"));
   for (const value of ["", "trailing.", "aux.txt", "a/b", "a\\b"]) assert.equal(safePathSegment(value), false);
   assert.equal(safePathSegment("Notas do João.md"), true);
+});
+
+test("a saved drive.file grant and its old history are ineligible for the first full Drive sync", async () => {
+  const clientId = "fixture-client";
+  const accountId = "fixture-account";
+  const storage = new Map([
+    ["gsync-papao-client-secret", "fixture-client-secret"],
+    ["gsync-papao-drive-grant", JSON.stringify({
+      clientId, accountId, scope: "https://www.googleapis.com/auth/drive.file", refreshToken: "old-grant",
+    })],
+  ]);
+  const app = {
+    fixtureData: {
+      version: 1,
+      settings: { clientId, folder: { id: vault.id, clientId, accountId }, propagateDeletes: true },
+      historyKey: JSON.stringify([vault.id, clientId, accountId]),
+      state: { "old-note.md": { remoteId: note.id } },
+      syncInProgress: true,
+    },
+    secretStorage: { getSecret: (key: string) => storage.get(key) ?? null, setSecret: (key: string, value: string) => storage.set(key, value) },
+    workspace: { onLayoutReady: (_fn: unknown) => {} },
+  };
+  const plugin = new (GSyncPlugin as any)(app) as GSyncPlugin;
+  await plugin.onload();
+  try {
+    assert.equal(plugin.isSignedIn(), false);
+    assert.equal(plugin.settings.folder?.id, vault.id);
+    assert.deepEqual(app.fixtureData.state, {});
+    assert.equal(app.fixtureData.syncInProgress, false);
+    assert.equal(app.fixtureData.historyKey, JSON.stringify([vault.id, clientId, accountId, SCOPE]));
+  } finally {
+    plugin.onunload();
+  }
 });
 
 test("onboarding and restart use verified credentials without persisting them in vault data", async () => {
@@ -202,7 +282,7 @@ test("onboarding and restart use verified credentials without persisting them in
     await new Promise((resolve) => setImmediate(resolve));
   }
   assert.equal(plugin.isSignedIn(), true);
-  await plugin.connectFolder("My vault", true);
+  await plugin.connectFolder(vault.id, false);
   assert.equal(app.fixtureData.settings.folder.id, vault.id);
   assert.doesNotMatch(JSON.stringify(app.fixtureData), /fixture-client-secret|new-refresh|initial-access|code_verifier/);
   plugin.onunload();

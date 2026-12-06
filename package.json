@@ -1,7 +1,7 @@
 {
   "name": "gsync-papao-mode",
-  "version": "1.2.0",
-  "description": "GSync Papão Mode: two-way vault sync with a dedicated private Google Drive folder",
+  "version": "1.3.0",
+  "description": "GSync Papão Mode: two-way vault sync with a Google Drive folder linked by ID",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",

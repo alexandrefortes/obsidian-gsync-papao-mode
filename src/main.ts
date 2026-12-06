@@ -1,11 +1,13 @@
 import { Notice, type ObsidianProtocolData, Platform, Plugin } from "obsidian";
-import { exchangeCode, isPendingValid, prepareSignIn, type PreparedSignIn, PROTOCOL_ACTION, refreshAccessToken, validRedirect } from "./auth";
+import { exchangeCode, isPendingValid, prepareSignIn, type PreparedSignIn, PROTOCOL_ACTION, refreshAccessToken, SCOPE, validRedirect } from "./auth";
 import { Credentials } from "./credentials";
-import { DriveClient, pathKey, safePathSegment } from "./drive";
+import { DriveClient, pathKey, safePathSegment, validDriveId } from "./drive";
 import { DEFAULT_SETTINGS, type FolderPair, type GSyncSettings, GSyncSettingTab, safeSettings } from "./settings";
 import { runSync, type SyncResult, type SyncState, underPrefix } from "./sync";
 import { runConfigSync } from "./config-sync";
 import { SyncProgress } from "./progress";
+import { DriveIndex } from "./drive-index";
+import { formatSyncError, isLogPath, writeSyncLog } from "./sync-log";
 
 const DATA_VERSION = 1;
 const PAIRS_FOLDER = ".gsync-papao-pairs";
@@ -18,11 +20,12 @@ interface PluginData {
   pairStates: Record<string, SyncState>;
   configState: SyncState;
   syncInProgress: boolean;
+  indexEpoch?: string;
 }
 
 function historyKey(settings: GSyncSettings): string {
   const folder = settings.folder;
-  return folder ? JSON.stringify([folder.id, folder.clientId, folder.accountId]) : "";
+  return folder ? JSON.stringify([folder.id, folder.clientId, folder.accountId, SCOPE]) : "";
 }
 
 export default class GSyncPlugin extends Plugin {
@@ -46,12 +49,15 @@ export default class GSyncPlugin extends Plugin {
   #progressLastPaint = 0;
   #settingTab!: GSyncSettingTab;
   #saving: Promise<void> = Promise.resolve();
+  #indexEpoch: string = crypto.randomUUID();
+  #refreshing: Promise<string> | null = null;
 
   async onload() {
     this.#credentials = new Credentials(this.app.secretStorage);
     const data = (await this.loadData()) as Partial<PluginData> | null;
     this.settings = safeSettings(data?.version === DATA_VERSION ? data.settings : undefined);
     if (this.settings.folder && data?.historyKey === historyKey(this.settings)) {
+      if (typeof data.indexEpoch === "string") this.#indexEpoch = data.indexEpoch;
       this.#state = data.state ?? {};
       this.#pairStates = data.pairStates ?? {};
       this.#configState = data.configState ?? {};
@@ -96,6 +102,7 @@ export default class GSyncPlugin extends Plugin {
         version: DATA_VERSION,
         settings: safeSettings(this.settings),
         historyKey: historyKey(this.settings),
+        indexEpoch: this.#indexEpoch,
         state: this.#state,
         pairStates: this.#pairStates,
         configState: this.#configState,
@@ -210,7 +217,7 @@ export default class GSyncPlugin extends Plugin {
       this.#credentials.setGrant(pending.clientId, accountId, tokens.refreshToken);
       this.#accessToken = tokens.accessToken;
       this.#expiresAt = tokens.expiresAt;
-      new Notice("GSync Papão: signed in with drive.file.");
+      new Notice("GSync Papão: signed in to Google Drive.");
     } catch (error) {
       new Notice("GSync Papão: " + (error as Error).message, 15000);
     } finally {
@@ -221,11 +228,16 @@ export default class GSyncPlugin extends Plugin {
 
   async #getAccessToken(): Promise<string> {
     if (this.#unloaded) throw new Error("The plugin was unloaded.");
+    if (this.#accessToken && Date.now() < this.#expiresAt) return this.#accessToken;
+    this.#refreshing ??= this.#refreshAccess().finally(() => { this.#refreshing = null; });
+    return this.#refreshing;
+  }
+
+  async #refreshAccess(): Promise<string> {
     const { clientId } = this.settings;
     const grant = this.#credentials.grant(clientId);
     const clientSecret = this.clientSecret;
     if (!grant || !clientSecret) throw new Error("Sign in to Google Drive first.");
-    if (this.#accessToken && Date.now() < this.#expiresAt) return this.#accessToken;
     const fresh = await refreshAccessToken(clientId, clientSecret, grant.refreshToken);
     if (this.#unloaded) throw new Error("The plugin was unloaded.");
     this.#accessToken = fresh.accessToken;
@@ -262,6 +274,7 @@ export default class GSyncPlugin extends Plugin {
   }
 
   #clearHistory() {
+    this.#indexEpoch = crypto.randomUUID();
     this.#state = {};
     this.#pairStates = {};
     this.#configState = {};
@@ -275,24 +288,33 @@ export default class GSyncPlugin extends Plugin {
     new Notice("GSync Papão: sync history reset.");
   }
 
-  async editPair(pair: FolderPair, key: "local" | "remote", value: string) {
-    this.#requireIdle();
-    if (pair[key] !== value) {
-      delete this.#pairStates[pair.id];
-      pair[key] = value;
-      await this.saveAll();
+  #clearPairHistory(id: string, ...localPaths: string[]) {
+    delete this.#pairStates[id];
+    const prefixes = localPaths.filter(Boolean).map(pathKey);
+    for (const path of Object.keys(this.#state)) {
+      if (prefixes.some((prefix) => underPrefix(pathKey(path), prefix))) delete this.#state[path];
     }
+  }
+
+  async editPair(pair: FolderPair, changes: Partial<Pick<FolderPair, "local" | "remote" | "remoteById">>) {
+    this.#requireIdle();
+    const next = { ...pair, ...changes };
+    if (Boolean(next.remoteById) !== Boolean(pair.remoteById)) next.remote = "";
+    if (pair.local === next.local && pair.remote === next.remote && pair.remoteById === next.remoteById) return;
+    this.#clearPairHistory(pair.id, pair.local, next.local);
+    Object.assign(pair, next);
+    await this.saveAll();
   }
 
   async addPair() {
     this.#requireIdle();
-    this.settings.pairs.push({ id: crypto.randomUUID(), local: "", remote: "" });
+    this.settings.pairs.push({ id: crypto.randomUUID(), local: "", remote: "", remoteById: true });
     await this.saveAll();
   }
 
   async removePair(pair: FolderPair) {
     this.#requireIdle();
-    delete this.#pairStates[pair.id];
+    this.#clearPairHistory(pair.id, pair.local);
     this.settings.pairs = this.settings.pairs.filter((entry) => entry !== pair);
     await this.saveAll();
   }
@@ -325,10 +347,46 @@ export default class GSyncPlugin extends Plugin {
     else if (showNotice && Platform.isMobile) this.#showSyncProgress();
   }
 
-  async #syncFolders(drive: DriveClient, rootId: string, s: GSyncSettings, quiet: boolean): Promise<SyncResult & { needsRestart: boolean }> {
+  async #openExternalPairs(drive: DriveClient, rootId: string, pairs: FolderPair[], errors: string[], newClient: () => DriveClient) {
+    const clients = new Map<string, DriveClient>();
+    const externalPairs = pairs.filter((pair) => pair.remoteById);
+    if (!externalPairs.length) return clients;
+
+    let mainAncestry: Set<string>;
+    try {
+      mainAncestry = await drive.rootAncestry();
+    } catch (error) {
+      errors.push("Could not verify the linked folder for extra pairs. " + (error as Error).message);
+      return clients;
+    }
+
+    const candidates: { pair: FolderPair; client: DriveClient; ancestry: Set<string> }[] = [];
+    for (const pair of externalPairs) {
+      try {
+        const client = newClient();
+        await client.openVaultFolder(pair.remote);
+        const ancestry = await client.rootAncestry();
+        if (ancestry.has(rootId) || mainAncestry.has(pair.remote)) {
+          throw new Error("The Drive destination overlaps the main vault folder.");
+        }
+        candidates.push({ pair, client, ancestry });
+      } catch (error) {
+        errors.push(pair.local + ": " + (error as Error).message);
+      }
+    }
+    for (const candidate of candidates) {
+      const overlap = candidates.some((other) => other !== candidate &&
+        (candidate.ancestry.has(other.pair.remote) || other.ancestry.has(candidate.pair.remote)));
+      if (overlap) errors.push(candidate.pair.local + ": The Drive destination overlaps another extra pair.");
+      else clients.set(candidate.pair.id, candidate.client);
+    }
+    return clients;
+  }
+
+  async #syncFolders(drive: DriveClient, rootId: string, s: GSyncSettings, quiet: boolean, errors: string[], newClient: () => DriveClient): Promise<SyncResult & { needsRestart: boolean }> {
     const total: SyncResult & { needsRestart: boolean } = {
       uploaded: 0, downloaded: 0, deletedLocal: 0, deletedRemote: 0,
-      conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [], needsRestart: false,
+      conflicts: [], errors, warnings: [], skipped: [], readOnlyKept: [], needsRestart: false,
     };
     const add = (result: SyncResult) => {
       for (const key of ["uploaded", "downloaded", "deletedLocal", "deletedRemote"] as const) total[key] += result[key];
@@ -347,34 +405,40 @@ export default class GSyncPlugin extends Plugin {
     };
 
     const configuredPairs = s.pairs.filter((p) => p.local || p.remote);
-    const safeLocal = (path: string) => !!path && path.split("/").every(safePathSegment);
+    const safeLocal = (path: string) => !!path && !isLogPath(path) && path.split("/").every(safePathSegment);
     const exclusivePrefixes = configuredPairs.map((p) => p.local).filter(safeLocal);
     const overlaps = (path: string, other: string) =>
       !!path && !!other && (underPrefix(pathKey(path), pathKey(other)) || underPrefix(pathKey(other), pathKey(path)));
     const pairs = configuredPairs.filter((p) => {
-      const valid = safeLocal(p.local) && safeLocal(p.remote) &&
-        !configuredPairs.some((q) => q.id !== p.id && (overlaps(p.local, q.local) || overlaps(p.remote, q.remote)));
+      const valid = safeLocal(p.local) && (p.remoteById ? validDriveId(p.remote) : p.remote.split("/").every(safePathSegment)) &&
+        !configuredPairs.some((q) => q.id !== p.id &&
+          (overlaps(p.local, q.local) || (!p.remoteById && !q.remoteById && overlaps(p.remote, q.remote))));
       if (!valid) total.errors.push("Invalid or overlapping extra folder pair: " + (p.local || p.remote));
       return valid;
     });
     add(await runSync(this.app, drive, s, this.#state, hooks, {
       localPrefix: "", remoteRootId: rootId, otherPrefixes: exclusivePrefixes, readOnly: false,
     }));
-    if (pairs.length) {
-      const pairsRoot = await drive.ensureChildFolder(rootId, PAIRS_FOLDER);
-      for (const pair of pairs) {
-        try {
-          if ((await this.app.vault.adapter.stat(pair.local))?.type === "file") {
-            throw new Error("The local folder pair path is a file.");
-          }
-          let pairFolder = pairsRoot;
-          for (const name of pair.remote.split("/")) pairFolder = await drive.ensureChildFolder(pairFolder, name);
-          add(await runSync(this.app, drive, s, this.#pairStates[pair.id] ??= {}, hooks, {
-            localPrefix: pair.local, remoteRootId: pairFolder, otherPrefixes: [], readOnly: false,
-          }));
-        } catch (error) {
-          total.errors.push(pair.local + ": " + (error as Error).message);
+    const externalClients = await this.#openExternalPairs(drive, rootId, pairs, total.errors, newClient);
+    let pairsRoot: string | undefined;
+    for (const pair of pairs) {
+      const pairDrive = pair.remoteById ? externalClients.get(pair.id) : drive;
+      if (!pairDrive) continue;
+      try {
+        if ((await this.app.vault.adapter.stat(pair.local))?.type === "file") {
+          throw new Error("The local folder pair path is a file.");
         }
+        let pairFolder = pair.remote;
+        if (!pair.remoteById) {
+          pairsRoot ??= await drive.ensureChildFolder(rootId, PAIRS_FOLDER);
+          pairFolder = pairsRoot;
+          for (const name of pair.remote.split("/")) pairFolder = await drive.ensureChildFolder(pairFolder, name);
+        }
+        add(await runSync(this.app, pairDrive, s, this.#pairStates[pair.id] ??= {}, hooks, {
+          localPrefix: pair.local, remoteRootId: pairFolder, otherPrefixes: [], readOnly: false,
+        }));
+      } catch (error) {
+        total.errors.push(pair.local + ": " + (error as Error).message);
       }
     }
     if (s.configSync.enabled) {
@@ -399,7 +463,8 @@ export default class GSyncPlugin extends Plugin {
     const settings = safeSettings(this.settings);
     const folder = settings.folder;
     const grant = this.#credentials.grant(settings.clientId);
-    if (!folder || !grant || !this.clientSecret || folder.clientId !== settings.clientId || folder.accountId !== grant.accountId) {
+    const clientSecret = this.clientSecret;
+    if (!folder || !grant || !clientSecret || folder.clientId !== settings.clientId || folder.accountId !== grant.accountId) {
       if (!quiet) new Notice("Sign in with the linked Google account and connect this vault's Drive folder first.");
       return;
     }
@@ -407,14 +472,23 @@ export default class GSyncPlugin extends Plugin {
     this.#busy = true;
     this.#syncInProgress = true;
     this.#interruptedLastTime = false;
+    const errors: string[] = [];
     try {
       await this.saveAll();
-      const drive = new DriveClient(() => this.#getAccessToken());
-      if (await drive.accountId() !== folder.accountId) throw new Error("The Google account changed. Sign in again.");
-      await drive.openVaultFolder(folder.id);
+      const binding = JSON.stringify([historyKey(settings), this.#indexEpoch, settings.fileTypes]);
+      const index = this.manifest?.dir
+        ? new DriveIndex(this.app.vault.adapter, this.manifest.dir, binding, grant.refreshToken)
+        : undefined;
+      const newClient = () => new DriveClient(() => this.#getAccessToken(), index, progress => {
+        const changed = this.#activeProgress?.preparing(progress);
+        this.#renderProgress(changed || (progress.phase === "folders" && progress.checked === progress.discovered), !quiet);
+      });
+      const drive = newClient();
       this.#activeProgress = new SyncProgress();
       this.#renderProgress(true, !quiet);
-      const result = await this.#syncFolders(drive, folder.id, settings, quiet);
+      if (await drive.accountId() !== folder.accountId) throw new Error("The Google account changed. Sign in again.");
+      await drive.openVaultFolder(folder.id);
+      const result = await this.#syncFolders(drive, folder.id, settings, quiet, errors, newClient);
       this.#syncInProgress = false;
       await this.saveAll();
 
@@ -424,15 +498,14 @@ export default class GSyncPlugin extends Plugin {
       if (result.deletedLocal + result.deletedRemote) parts.push("🗑" + (result.deletedLocal + result.deletedRemote));
       if (result.conflicts.length) parts.push("⚠ " + result.conflicts.length + " conflict(s)");
       this.#setStatus("GSync Papão: " + (result.errors.length ? "⚠" : "✓"));
-      if (!quiet || parts.length || result.errors.length) new Notice("GSync Papão: " + (parts.join(" ") || "up to date"));
-      if (result.errors.length) new Notice(result.errors.length + " sync error(s). First: " + result.errors[0], 15000);
+      if (parts.length || (!quiet && !errors.length)) new Notice("GSync Papão: " + (parts.join(" ") || "up to date"));
       if (result.conflicts.length) new Notice("Both sides changed. Drive copies were preserved:\n" + result.conflicts.slice(0, 5).join("\n"), 15000);
       if (result.skipped.length) new Notice("Files skipped over the size limit:\n" + result.skipped.slice(0, 5).join("\n"), 15000);
       if (result.needsRestart) new Notice("Settings arrived from Drive. Restart Obsidian to apply them.", 0);
       if (result.warnings.length) new Notice(result.warnings[0], 15000);
     } catch (error) {
       this.#setStatus("GSync Papão: error");
-      new Notice("GSync Papão: " + (error as Error).message, 15000);
+      errors.push(error instanceof Error ? error.message : "Unexpected sync failure.");
     } finally {
       this.#progressNotice?.hide();
       this.#progressNotice = null;
@@ -443,9 +516,21 @@ export default class GSyncPlugin extends Plugin {
           await this.saveAll();
         }
       } catch {
-        new Notice("GSync Papão could not save the sync history.", 15000);
+        errors.push("GSync Papão could not save the sync history.");
       } finally {
         this.#busy = false;
+      }
+      if (errors.length) {
+        const secrets = [clientSecret, grant.refreshToken, this.#accessToken];
+        const messages = errors.map(message => formatSyncError(message, secrets));
+        let report: string;
+        try {
+          const path = await writeSyncLog(this.app.vault, messages);
+          report = "Report saved to " + path;
+        } catch {
+          report = "Could not save the error report in gsync-log/.";
+        }
+        new Notice(`GSync Papão: ${messages.length} sync error(s). ${messages[0]}\n${report}`, 15000);
       }
     }
   }

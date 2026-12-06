@@ -3,6 +3,7 @@ import type GSyncPlugin from "./main";
 import { validDriveId } from "./drive";
 import { DEFAULT_TRANSFER_CHUNK_MIB, normalizeTransferChunkSizeMiB, TRANSFER_CHUNK_OPTIONS_MIB } from "./transfer-settings";
 import { type ConfigSyncSettings, DEFAULT_CONFIG_SYNC } from "./config-sync";
+import { FILE_TYPES, fileTypeSettings, type FileTypes } from "./file-types";
 
 export interface FolderBinding {
   id: string;
@@ -14,6 +15,7 @@ export interface FolderPair {
   id: string;
   local: string;
   remote: string;
+  remoteById?: boolean;
 }
 
 export interface GSyncSettings {
@@ -24,6 +26,7 @@ export interface GSyncSettings {
   syncOnStartup: boolean;
   propagateDeletes: boolean;
   excludes: string;
+  fileTypes: FileTypes;
   maxFileSizeMB: number;
   transferChunkSizeMiB: number;
   pairs: FolderPair[];
@@ -39,6 +42,7 @@ export const DEFAULT_SETTINGS: GSyncSettings = {
   propagateDeletes: false,
   excludes: "# One rule per line. Hidden files and folders are skipped.\ndesktop.ini\nThumbs.db\n",
   maxFileSizeMB: 25,
+  fileTypes: fileTypeSettings(),
   transferChunkSizeMiB: DEFAULT_TRANSFER_CHUNK_MIB,
   pairs: [],
   configSync: DEFAULT_CONFIG_SYNC,
@@ -60,11 +64,12 @@ export function safeSettings(input: Partial<GSyncSettings> = {}): GSyncSettings 
     syncOnStartup: input.syncOnStartup === true,
     propagateDeletes: input.propagateDeletes === true,
     excludes: typeof input.excludes === "string" ? input.excludes : DEFAULT_SETTINGS.excludes,
+    fileTypes: fileTypeSettings(input.fileTypes),
     maxFileSizeMB: whole(input.maxFileSizeMB, DEFAULT_SETTINGS.maxFileSizeMB),
     transferChunkSizeMiB: normalizeTransferChunkSizeMiB(input.transferChunkSizeMiB),
     pairs: Array.isArray(input.pairs) ? input.pairs.filter((p) =>
       p && /^[a-f\d-]{36}$/i.test(p.id) && typeof p.local === "string" && typeof p.remote === "string")
-      .map(({ id, local, remote }) => ({ id, local, remote })) : [],
+      .map(({ id, local, remote, remoteById }) => ({ id, local, remote, remoteById: remoteById === true })) : [],
     configSync: {
       enabled: config?.enabled === true,
       core: config?.core !== false,
@@ -120,7 +125,8 @@ export class GSyncSettingTab extends PluginSettingTab {
 
     const login = new Setting(containerEl);
     const signedIn = this.plugin.isSignedIn();
-    login.setName(signedIn ? "Signed in with drive.file" : "Sign in to Google Drive");
+    login.setName(signedIn ? "Signed in to Google Drive" : "Sign in to Google Drive")
+      .setDesc("Google grants access to your Drive. GSync operates within the folder you link below.");
     login.addButton((button) =>
       button.setButtonText(signedIn ? "Sign in again" : "Sign in with Google")
         .setCta().onClick(() => { void perform(() => this.plugin.startSignIn()); }));
@@ -144,15 +150,15 @@ export class GSyncSettingTab extends PluginSettingTab {
           perform(() => this.plugin.disconnectFolder(), true)));
     } else {
       let folderName = this.app.vault.getName();
-      new Setting(containerEl).setName("Create a private folder")
+      new Setting(containerEl).setName("Create a Drive folder")
         .setDesc("Create a folder in My Drive on the first device.")
         .addText((field) => field.setValue(folderName).onChange((value) => { folderName = value; }))
         .addButton((button) => button.setButtonText("Create").onClick(() =>
           perform(() => this.plugin.connectFolder(folderName.trim(), true), true)));
 
       let folderId = "";
-      new Setting(containerEl).setName("Connect another device")
-        .setDesc("Paste the folder ID shown on the first device. Use the same Google account and OAuth client.")
+      new Setting(containerEl).setName("Connect an existing Drive folder")
+        .setDesc("Paste the ID from the folder URL in My Drive. Use the same Google account and OAuth client on each device.")
         .addText((field) => field.setPlaceholder("Drive folder ID").onChange((value) => { folderId = value; }))
         .addButton((button) => button.setButtonText("Connect").onClick(() =>
           perform(() => this.plugin.connectFolder(folderId.trim(), false), true)));
@@ -197,6 +203,14 @@ export class GSyncSettingTab extends PluginSettingTab {
           }));
       });
 
+    new Setting(containerEl).setName("File types to sync").setHeading()
+      .setDesc("Only selected file types sync in either direction. Other files stay in place.");
+    for (const { key, label, extensions } of FILE_TYPES) {
+      new Setting(containerEl).setName(label).setDesc(extensions.split(" ").map(ext => "." + ext).join(", "))
+        .addToggle(toggle => toggle.setValue(s.fileTypes[key]).onChange(value =>
+          perform(async () => { s.fileTypes[key] = value; await this.plugin.saveAll(); })));
+    }
+
     new Setting(containerEl).setName("Exclude").setDesc("Folder prefixes, *.ext patterns, or exact file names.")
       .addTextArea((field) => {
         field.inputEl.rows = 6;
@@ -210,13 +224,17 @@ export class GSyncSettingTab extends PluginSettingTab {
         perform(() => this.plugin.resetHistory())));
 
     new Setting(containerEl).setName("Extra folder pairs").setHeading()
-      .setDesc("Each pair uses a separate subfolder inside the linked vault folder.");
+      .setDesc("Map vault subfolders to their own destinations in My Drive.");
     for (const pair of s.pairs) {
       new Setting(containerEl).setName("Extra folder pair")
         .addText((field) => field.setPlaceholder("Vault folder").setValue(pair.local).onChange((value) =>
-          perform(() => this.plugin.editPair(pair, "local", value.trim()))))
-        .addText((field) => field.setPlaceholder("Relative Drive folder").setValue(pair.remote).onChange((value) =>
-          perform(() => this.plugin.editPair(pair, "remote", value.trim()))))
+          perform(() => this.plugin.editPair(pair, { local: value.trim() }))))
+        .addDropdown((field) => field.addOption("id", "Separate folder by ID")
+          .addOption("relative", "Inside linked folder")
+          .setValue(pair.remoteById ? "id" : "relative")
+          .onChange((value) => perform(() => this.plugin.editPair(pair, { remoteById: value === "id" }), true)))
+        .addText((field) => field.setPlaceholder(pair.remoteById ? "Drive folder ID" : "Relative folder path")
+          .setValue(pair.remote).onChange((value) => perform(() => this.plugin.editPair(pair, { remote: value.trim() }))))
         .addButton((button) => button.setButtonText("Remove").onClick(() =>
           perform(() => this.plugin.removePair(pair), true)));
     }
@@ -225,7 +243,7 @@ export class GSyncSettingTab extends PluginSettingTab {
 
     const config = s.configSync;
     new Setting(containerEl).setName("Sync settings and plugins")
-      .setDesc("Optional. The private Drive copy may include plugin code and settings containing keys. Enable only if you trust every device connected to this folder.")
+      .setDesc("Optional. The Drive copy may include plugin code and settings containing keys. Enable only if you trust everyone who can write to this folder.")
       .addToggle((toggle) => toggle.setValue(config.enabled).onChange((value) =>
         perform(async () => { config.enabled = value; await this.plugin.saveAll(); }, true)));
     if (config.enabled) {

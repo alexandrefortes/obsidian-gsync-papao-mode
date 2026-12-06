@@ -1,28 +1,43 @@
-# GSync Papão Mode
+# GSync Papão Mode 1.3.0
 
-GSync Papão Mode synchronizes an Obsidian vault with a dedicated private Google Drive folder on desktop, Android, and iOS. It is a fork of **GSync by Dmitry Goncharenko (dg0988)**, based on upstream release 1.1.2. The original work and its contributors are credited under the MIT license.
+GSync Papão Mode syncs notes and attachments both ways between an Obsidian vault and a folder you own in My Drive. On the next sync, it picks up supported files added directly in Drive or through a connector. Empty folders created in Drive appear in the vault. Local folders are created in Drive when you upload files into them.
 
-[Original plugin in the Obsidian directory](https://community.obsidian.md/plugins/gsync) · [Original GitHub repository and upstream](https://github.com/dg0988/ObsidianGSync) · [Papão Mode releases](https://github.com/alexandrefortes/obsidian-gsync-papao-mode/releases)
+This is a fork of **GSync by Dmitry Goncharenko (dg0988)**, distributed under the MIT license.
 
-## What changed
+[Original plugin in the Obsidian directory](https://community.obsidian.md/plugins/gsync) · [Original GitHub repository and upstream](https://github.com/dg0988/ObsidianGSync)
 
-| Change | Reason |
+## Differences from GSync 1.1.2
+
+| Original GSync | Papão Mode |
 | --- | --- |
-| OAuth requires Google's `drive.file` scope. Fresh sign-in must return that scope alone. | This avoids granting permission to read and manage all files in the Google account. |
-| The fork creates a private folder. Every device links to it by ID and checks the OAuth client, Google account, and file ancestry. | A folder rename preserves the link. A missing or invalid ID stops sync. |
-| The refresh token, client secret, and pending PKCE verifier go into Obsidian SecretStorage. | Vault settings and ordinary vault backups no longer carry these secrets. Each device signs in separately. |
-| Sign-in requires your HTTPS callback and uses opaque state and PKCE. | You choose who serves the redirect page. The callback receives the short-lived authorization response without the vault name. |
-| Notes, extra folder pairs, and optional settings sync use the same linked Drive folder. | All sync destinations stay inside the vault folder. |
-| Startup sync, periodic sync, deletion propagation, and settings sync start disabled. | The first sync is explicit. You can review it before enabling unattended or destructive behavior. |
-| The fork has its own Obsidian plugin ID, `gsync-papao-mode`. | Obsidian can distinguish the fork from upstream and its updates. |
+| Defaults to the author's GitHub Pages callback. The OAuth state includes the vault name. | Requires an explicit HTTPS callback URL. The state is random, and the callback opens Obsidian without specifying a vault. |
+| The refresh token and OAuth client secret are saved in the plugin's vault settings. | The refresh token, client secret, and pending PKCE verifier use Obsidian SecretStorage. Each device signs in separately. |
+| Finds the destination by its path in Drive. | Links the folder by ID, Google account, and OAuth client. A rename preserves the link. The sync client checks ancestry before operations and respects Drive permissions for each action. |
+| Creates a local folder when downloading a file into it. | Also creates empty remote folders locally, subject to the same sync scope and exclusions. |
+| Lists the entire Drive folder tree one folder at a time on each sync. | Reads up to four folders in parallel, shows preparation progress and uses Drive changes to refresh affected folders on later syncs. |
+| Sync on startup, a 10-minute sync interval, and deletion propagation are enabled by default. | All three settings are off by default and can be enabled individually. |
+| Uses exclusion rules and a file size limit for ordinary vault files. | Also filters by file type. Markdown, audio, video and images are selected by default. |
+| Checks for a free conflict filename on Android. | Checks for a free conflict filename on all platforms. |
+| Reports sync failures in a temporary notice that shows the first error. | Also saves a Markdown report in `gsync-log/` with all errors collected during the sync. Drive name conflicts identify the folder and both names. |
+| Before moving a locally deleted note or attachment to the Drive trash, checks its saved checksum or modification time. | Also checks that the Drive file ID matches the saved ID. |
+| A vault subfolder can be paired with a separate path in My Drive. | An extra pair can link to a separate folder by ID or use a relative destination inside the linked Drive folder. Separate destinations must have distinct, non-overlapping trees. |
+| Supports folders shared with you in My Drive and, with the GSync Teams add-on, Shared Drives. | The main folder and separate pair destinations must be folders you own in My Drive. |
 
-Notes and attachments retain two-way synchronization, size limits, conflict copies, incremental hashing, and Android transfer staging and recovery. Import an existing vault from a local copy. The original GSync Teams add-on and Shared Drives integration require permissions and targets outside this fork's private-folder model.
+## What syncs
+
+- Under **File types to sync**, select **Markdown** (`.md`), **Audio**, **Video** and **Images** independently. All four start enabled. Each toggle lists its extensions. Matching ignores capitalization and uses the final extension.
+- Only selected file types sync in the main folder and extra pairs. Other files, including PDFs, text files (`.txt`), Canvas and Bases files, stay in place on each side. GSync ignores them even when **Sync deletions** is on. Optional settings and plugin sync is separate.
+- The default file limit is 25 MiB. Set **Max file size (MB)** to `0` to remove it.
+- Ordinary file sync skips hidden paths, the vault configuration folder, Google-native documents, Drive shortcuts and matches for **Exclude**. Duplicate names or unsupported paths in Drive can stop a sync.
+- If a note or attachment changes on both sides and the contents differ, the plugin keeps the local version and saves the Drive version as a conflict copy.
+- File comparisons support incremental hashing. Android transfers use staging and recovery for interrupted transfers.
+- With **Sync deletions** off, a file deleted on one side can be restored from the other on the next sync. Deletion sync applies to files. Deleting an empty folder locally does not remove it from Drive.
 
 ## Authorization and trust boundaries
 
-Google grants `drive.file` per file opened or created with the OAuth project. Google Drive does not issue OAuth bearer tokens for an arbitrary folder subtree. Papão Mode enforces the folder boundary in its sync client, checking private ownership and ancestry before file operations. Use **one dedicated Google Cloud OAuth project per vault**, and reuse its OAuth client on all devices that sync that vault. A copied token can still touch the files granted to its project and can create new files. The plugin's folder checks cannot constrain someone using the token outside the plugin.
+Google grants the `drive` scope across your Drive. This makes files created outside GSync visible without opening them individually. The plugin checks that files belong to the linked folder or an explicitly configured extra pair. A token used outside the plugin still has the access granted by Google. Use a dedicated Google Cloud OAuth client for GSync and reuse it on the devices that sync this vault. A separate writer can move an item between the plugin's membership check and its next request.
 
-Files put in the managed folder independently through the Drive website, Drive for Desktop, or other apps might be invisible under `drive.file`. Import files through Obsidian and use the managed folder exclusively for this fork. Avoid concurrent edits to the same files, especially during the first sync. A separate writer can change an item between the plugin's membership check and its next request.
+The [Drive change feed](https://developers.google.com/workspace/drive/api/guides/manage-changes) covers the account. GSync requests file and parent IDs, change types, removal flags and page tokens to identify affected folders. It does not request file names or contents through this feed. Each device saves a local index for each sync destination in `drive-index-*.cache` in the plugin directory. The index contains names, IDs, file metadata and a change cursor. It is signed to detect tampering and stored without encryption. Keep it private and copy only the installation files between devices.
 
 SecretStorage keeps secrets outside the vault's plugin data file. Other code running with Obsidian's permissions and access to the device remain part of the trust boundary. Connections use HTTPS. Files are uploaded to Google Drive without end-to-end encryption from this plugin. The HTTPS callback host receives the authorization response. Host it somewhere you control and trust.
 
@@ -30,34 +45,96 @@ SecretStorage keeps secrets outside the vault's plugin data file. Other code run
 
 ## Install
 
-Requires **Obsidian 1.12.3 or newer**. Download `main.js` and `manifest.json` from a reviewed Papão Mode release. For a manual installation, place both in your vault's `.obsidian/plugins/gsync-papao-mode/` folder and restart Obsidian. Enable **GSync Papão Mode** under **Community plugins**.
+Requires **Obsidian 1.12.3 or newer**.
 
-On mobile, use a file manager that can access the vault configuration directory or use [BRAT](https://community.obsidian.md/plugins/obsidian42-brat) with `alexandrefortes/obsidian-gsync-papao-mode`. Follow the same sign-in and folder-linking steps on each device.
+1. Get `main.js` and `manifest.json` from the same build. To [build locally](#development), run `npm ci` and `npm run build` in the plugin directory. This generates `main.js` next to the existing `manifest.json`.
+2. In the destination vault, create `.obsidian/plugins/gsync-papao-mode/` if needed. Copy only those two files into it.
+3. Restart Obsidian, open that vault and enable **GSync Papão Mode** under **Community plugins**.
 
 ## Configure Google OAuth
 
-1. Create a dedicated [Google Cloud project](https://console.cloud.google.com/) for this vault and enable the **Google Drive API**.
-2. Configure the OAuth consent screen and audience. Use the `drive.file` scope. For an external app in Testing, add your Google account as a test user. Google may expire that test grant after seven days.
-3. Host this release's [callback.html](docs/callback.html) on HTTPS under your control.
-4. Create a **Web application** OAuth client. Register the exact HTTPS callback URL as an authorized redirect URI.
-5. Enter the client ID, client secret, and callback URL in GSync Papão Mode settings. Tap **Sign in with Google** and keep this vault active when returning to Obsidian. Sign in separately on each device.
+Use [Google Personal mode](https://support.google.com/cloud/answer/15544987?hl=en) if you are the only person using this OAuth client. Only the Google account that creates the app can authorize it, including on your other devices. Personal mode skips app verification and the unverified-app warning. It also removes the seven-day sign-in limit for test users. You may still need to sign in again if you revoke access or Google invalidates the token.
+
+Complete steps 1–3 once, preferably on a computer. Repeat step 4 on each device with the same credentials.
+
+### 1. Publish the callback on GitHub Pages
+
+After you approve access, Google sends your browser to an HTTPS page. That page opens Obsidian to finish sign-in. If you already host this fork's [callback.html](docs/callback.html) at an HTTPS address you control, **skip to the check below**.
+
+1. Choose a GitHub repository you control. For a new site on GitHub Free, create a public repository with a README so the `main` branch exists. If `main` already contains this fork's `docs/callback.html`, go to step 3 below.
+2. Open [callback.html](docs/callback.html) and copy the full HTML source. At the root of the destination repository, choose **Add file → Create new file**, enter `docs/callback.html` as the filename, paste the HTML and commit it to `main`. Pages publishes the whole `docs/` directory. Keep credentials and private files out of it.
+3. Open the repository's **Settings → Pages**. Under **Build and deployment → Source**, choose **Deploy from a branch**. Select **main** and **/docs**, then click **Save**.
+4. Wait for deployment to finish. In **Settings → Pages**, copy the published site address and append `callback.html` after the final slash. For a project site, the result usually looks like `https://YOUR-USERNAME.github.io/YOUR-REPOSITORY/callback.html`. The `/docs` directory is the site root, so it stays out of the URL.
+
+**Check the page.** Open the HTTPS URL directly in your phone's browser. You should see **GSync Papão Mode sign-in** and “Start sign-in from the plugin settings in Obsidian.” This confirms the page is reachable. The return to Obsidian happens only when you start a login from the plugin. Copy the exact HTTPS URL for steps 2 and 4.
+
+[GitHub Pages publishing sources](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
+
+### 2. Create a Personal mode OAuth client
+
+1. Sign in to Google with the account that owns your vault folder. Open the [Personal mode setup page](https://console.cloud.google.com/auth/overview/personal) and check the account shown in the top-right corner.
+2. If this is your first Personal mode project, Google creates one when you continue. The default name is `personal-mode-app`. If you already have a Personal project, select it or choose **Create a new project**. [Google fixes the audience type at setup](https://support.google.com/cloud/answer/15549945?hl=en). An existing **External** or **Internal** project cannot be converted to **Personal**.
+3. Under **Application type**, choose **Web application**, even for Android. Google sends the browser to the HTTPS page first. That page handles the `obsidian://gsync-papao-auth` link.
+4. Under **Authorized redirect URIs**, add the exact HTTPS URL from step 1, including `callback.html`. Leave **Authorized JavaScript origins** empty if shown.
+5. Review the terms, check the box if you agree and click **Continue**.
+6. In **OAuth client created**, copy the **Client ID** and **Client secret** into a password manager before closing the dialog. Google only shows the full secret at creation. Keep it out of GitHub, the HTML and your vault notes.
+
+### 3. Enable the Google Drive API
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and select the Personal mode project from step 2 in the top bar.
+2. Go to **APIs & Services → Library**, search for **Google Drive API** and open it. Click **Enable**. If you see **Manage**, the API is already enabled.
+3. To check the setup, open **[Google Auth Platform](https://console.cloud.google.com/auth/overview) → Audience**. The user type should be **Personal**. This mode has no publishing status. You can proceed directly to sign-in.
+
+### 4. Sign in on each device
+
+**Switching OAuth clients on a linked vault?** Back up the vault first. In GSync settings, turn off automatic sync and **Sync deletions**, use **Copy folder ID** and save the ID, then choose **Disconnect folder** before replacing the credentials. This clears the plugin's sync history and leaves the files in place. After signing in, reconnect the same folder by ID and review a manual sync before restoring your settings.
+
+1. Open the target vault in Obsidian. Go to **Settings → GSync Papão Mode → Google account**.
+2. Paste the values from step 2 into **OAuth client ID** and **OAuth client secret**. Paste the address from step 1 into **HTTPS callback URL**.
+3. Tap **Sign in with Google**. Select the account that created the Personal mode app. The plugin requests `https://www.googleapis.com/auth/drive` so it can sync files added by other apps. Review the full Drive permission before approving. Keep the same vault active.
+4. When the callback page appears, allow the browser to open Obsidian. If it waits, tap **Open Obsidian**. Confirm that the plugin settings show **Signed in to Google Drive**, then [link the vault folder](#link-the-same-folder-on-your-devices).
+
+| If you see… | What to check |
+| --- | --- |
+| **404** on the callback page | Check the Pages deployment, branch, publishing directory and exact filename `callback.html`. |
+| `redirect_uri_mismatch` | Compare **Authorized redirect URIs** with **HTTPS callback URL**. They must [match exactly](https://developers.google.com/identity/protocols/oauth2/web-server#httprest), including capitalization and trailing slashes. |
+| `client_user_mismatch` | In the browser, choose the Google account that created the Personal mode app. Other project owners and editors cannot authorize it. |
+| **Testing** or **In production** under **Audience** | Check the project selector. Use the Personal mode project and its client credentials from step 2. |
+| Obsidian opens but stays signed out | Return to the vault where you started and begin a fresh sign-in. Each attempt is valid for 15 minutes. |
 
 ## Link the same folder on your devices
 
-1. On the first device, back up the local vault. After signing in, enter a name under **Create a private folder** and choose **Create**. Leave the Drive folder private.
-2. Run **Sync now**. Check the uploaded files, skipped files, errors, and conflicts before connecting another device.
-3. Copy the connected folder ID. On each additional device, sign in to the same Google account using the same OAuth client. Paste the folder ID in **Connect another device**, choose **Connect**, and run **Sync now**. An empty local destination vault is simplest when connecting another device.
-4. Enable periodic, startup, or deletion sync if you need it. Keep a versioned backup and verify that you can restore it before enabling deletion propagation.
+1. Back up the vault. After signing in, open its folder in My Drive and copy the ID after `/folders/` in the address. Paste it in **Connect an existing Drive folder** and choose **Connect**. Use **Create a Drive folder** if you are starting with a new folder.
+2. If you use **Extra folder pairs**, configure them on each device before its first sync so paired files go to the intended destination.
+3. Run **Sync now**. Check the transfer counts, skipped files and conflict notices. On additional devices, use the same Google account, OAuth client and folder ID. You can use **Copy folder ID** on the first device.
+4. Enable periodic or startup sync if needed. The timer runs inside Obsidian. Keep a versioned backup and verify that you can restore it before enabling **Sync deletions**.
 
-**Extra folder pairs** use relative Drive paths under `.gsync-papao-pairs` within the linked folder. Set the same pair mappings on each device that should see those files. The main sync skips the paired paths.
+### Follow sync progress on Android
 
-**Sync settings and plugins** is optional and off initially. It can copy plugin code and settings containing other plugins' keys. GSync Papão Mode, original GSync, and GDrive Vault Sync directories stay local. Enable only the categories you need and trust the devices that can write to the folder.
+Tap **Sync now** and keep Obsidian open. The notice shows the Drive change check, then folders checked, then files and transfers. The folder total grows as GSync discovers subfolders. **Cached** counts folders whose previous listing was reused. To reopen the notice during a sync, run **Show sync progress** from the command palette.
 
-## Migrate from the original GSync
+The first sync on each device reads the full folder tree and can take a while. On later syncs, GSync reads the changes since the last complete listing and refreshes affected folders, including both ends of a move. It still checks local files and verifies Drive permissions before transfers. Interrupted listings do not advance the saved cursor. If a sync fails, retry **Sync now**.
 
-Back up the vault and disable the original plugin. Keep the original Drive folder as a separate copy. Use a new OAuth project, upload the local vault to the new managed folder from within Papão Mode, and verify the first device before connecting the others.
+Changing **File types to sync**, replacing the Google grant or losing the index triggers a fresh scan. To force a new scan while keeping file history, close Obsidian and remove only the `drive-index-*.cache` files in the plugin directory. **Reset sync history** also clears the records used to recognize changes and deletions.
 
-When you finish using the original plugin, revoke its permission in [Google Account connections](https://myaccount.google.com/connections). Protect or remove copies of `.obsidian/plugins/gsync/data.json` that still contain the old refresh token or OAuth client secret. Papão Mode's **Sign out on this device** clears its saved grant locally. Revoke its permission in your Google Account to end access at Google.
+### Find a sync error report
+
+When a manual or automatic sync fails, open `gsync-log/` at the root of the vault on that device. The notice shows the report path. Each failed run creates one Markdown note with a UTC timestamp and the errors collected before the run ended. Successful runs create no report.
+
+GSync reserves this folder for local reports and excludes it from sync, including extra folder pairs. Other tools that copy the vault may still copy these notes. Review file names and paths before sharing a report.
+
+### Extra folder pairs
+
+Choose **Add folder pair**. In **Vault folder**, enter a relative path such as `Projects` or `Work/Projects`, without a leading or trailing slash. Local pairs cannot overlap. The main sync skips paired paths, even if the pair's destination is invalid.
+
+- **Separate folder by ID** links the subfolder to a folder you own elsewhere in My Drive. Paste its folder ID. It must be separate from the main folder and other destinations, with no nesting in either direction.
+- **Inside linked folder** takes a relative path without a leading or trailing slash. With `My Drive/Vault` as the main folder, entering `Projects` sends files to `My Drive/Vault/.gsync-papao-pairs/Projects`.
+
+### Sync settings and plugins
+
+This option is off by default. It can copy plugin code and settings containing other plugins' keys. GSync Papão Mode, original GSync, and GDrive Vault Sync directories stay local. Enable only the categories you need and trust the devices that can write to the folder.
+
+Settings sync does not create conflict copies. For files present on both sides, the Drive copy wins on first sync and local edits win later conflicts. The enabled-plugin list is merged separately. Before moving a file to the Drive trash, settings sync checks its saved Drive ID and checksum or modification time.
 
 ## Development
 
@@ -70,7 +147,9 @@ npm run build
 npm run lint
 ```
 
-Tests simulate the Drive API and Obsidian adapters. Verify the release on desktop, Android, and iOS using a disposable vault and account data before adopting it with a working vault. Include a cold restart, a second-device connection by ID, and a backup restore.
+Tests simulate the Drive API and Obsidian adapters. For Android validation, use a disposable vault and the hosted callback. Check the return to Obsidian, token renewal after a restart, a new file added through Drive, a new file added through the connector, a nested empty folder, and a note uploaded from Android.
+
+Run a second sync without edits and check for cached folders. Move a note between two Drive folders, sync again and verify both locations with your chosen deletion setting. Repeat after restarting Obsidian.
 
 The fork uses `origin` for [Papão Mode](https://github.com/alexandrefortes/obsidian-gsync-papao-mode) and `upstream` for [Dmitry Goncharenko's GSync](https://github.com/dg0988/ObsidianGSync).
 

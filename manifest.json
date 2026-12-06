@@ -1,9 +1,9 @@
 {
   "id": "gsync-papao-mode",
   "name": "GSync Papão Mode",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "minAppVersion": "1.12.3",
-  "description": "Two-way sync with a dedicated private Google Drive folder using per-file authorization. Works on desktop and mobile.",
+  "description": "Two-way Google Drive sync for an Obsidian vault, linked by folder ID. Works on desktop and mobile.",
   "author": "Dmitry Goncharenko and Alexandre Fortes",
   "authorUrl": "https://github.com/alexandrefortes/obsidian-gsync-papao-mode",
   "isDesktopOnly": false,

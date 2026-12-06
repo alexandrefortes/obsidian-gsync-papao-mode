@@ -2,7 +2,7 @@ import { requestUrl } from "obsidian";
 
 const AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
-export const SCOPE = "https://www.googleapis.com/auth/drive.file";
+export const SCOPE = "https://www.googleapis.com/auth/drive";
 export const PROTOCOL_ACTION = "gsync-papao-auth";
 const PENDING_TTL_MS = 15 * 60 * 1000;
 
@@ -39,7 +39,7 @@ export function validRedirect(value: string): boolean {
 
 function readToken(token: TokenResponse, requireScope: boolean) {
   if ((requireScope || token.scope !== undefined) && token.scope?.trim() !== SCOPE) {
-    throw new Error("Google did not grant only drive.file. Revoke the old grant and use a dedicated OAuth project.");
+    throw new Error("Google did not grant the required Drive scope. Sign in with a dedicated OAuth client.");
   }
   if (typeof token.access_token !== "string" || !token.access_token || !Number.isFinite(token.expires_in) || token.expires_in <= 0) {
     throw new Error("Google returned an invalid access token response.");

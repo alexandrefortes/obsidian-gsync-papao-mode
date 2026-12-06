@@ -3,7 +3,8 @@ export class TFile {}
 export const requestUrl = (options: unknown) => (globalThis as any).requestUrlMock(options);
 
 export class Notice {
-  constructor(_message: string, _timeout?: number) {}
+  static lastMessage = "";
+  constructor(message: string, _timeout?: number) { Notice.lastMessage = message; }
   hide() {}
   setMessage(_message: string) {}
 }

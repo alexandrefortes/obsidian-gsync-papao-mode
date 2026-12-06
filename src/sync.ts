@@ -7,6 +7,8 @@ import { transferChunkBytes } from "./transfer-settings";
 import { assertLocalUnchanged, sameStat, Snapshot } from "./local-files";
 import { hashLocalFile, validSha256 } from "./checksum";
 import { sameRemoteVersion } from "./remote-metadata";
+import { isLogPath } from "./sync-log";
+import { fileTypeFilter } from "./file-types";
 
 /** What both sides looked like the last time this path was in sync. */
 export interface SyncRecord {
@@ -107,26 +109,33 @@ export async function runSync(
   const vault = app.vault;
   const res: SyncResult = { uploaded: 0, downloaded: 0, deletedLocal: 0, deletedRemote: 0, conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [] };
   const prefix = scope.localPrefix.replace(/^\/+|\/+$/g, "");
-  const inScope = (path: string) => underPrefix(path, prefix) && !scope.otherPrefixes.some((o) => o && underPrefix(path, o));
+  const inScope = (path: string) => !isLogPath(path) && underPrefix(path, prefix) && !scope.otherPrefixes.some((o) => o && underPrefix(path, o));
   /** Vault path -> path inside the Drive folder. */
   const toRemote = (path: string) => (prefix ? path.slice(prefix.length + 1) : path);
   const toVault = (rel: string) => (prefix ? (rel ? `${prefix}/${rel}` : prefix) : rel);
   const maxBytes = Math.max(0, settings.maxFileSizeMB) * 1024 * 1024;
   const rules = parseExcludes(settings.excludes);
   const configDir = vault.configDir;
+  const allowed = fileTypeFilter(settings.fileTypes);
+  const includeFile = (path: string) => allowed(path) && inScope(path) && !isExcluded(path, rules, configDir);
   const android = Platform.isAndroidApp ? new AndroidFiles(vault.adapter, configDir) : null;
   if (android) res.warnings.push(...await android.recover());
 
   const rootId = scope.remoteRootId;
-  const listed: RemoteTree = await drive.listTree(rootId);
+  const listed: RemoteTree = await drive.listTree(rootId, !prefix, allowed);
   res.warnings.push(...listed.warnings);
   // Re-key the Drive listing by vault path, so the rest of the engine works in vault paths.
   const tree: RemoteTree = { files: new Map(), folders: new Map(), warnings: listed.warnings };
-  for (const [rel, f] of listed.files) tree.files.set(toVault(rel), f);
+  for (const [rel, f] of listed.files) {
+    const path = toVault(rel);
+    if (includeFile(path)) tree.files.set(path, f);
+  }
   for (const [rel, id] of listed.folders) tree.folders.set(toVault(rel), id);
+  const remoteFolders = [...tree.folders.keys()].filter((path) =>
+    path && inScope(path) && !isExcluded(path, rules, configDir) && !isExcluded(path + "/", rules, configDir));
 
   const local = new Map<string, TFile>();
-  for (const f of vault.getFiles()) if (inScope(f.path) && !isExcluded(f.path, rules, configDir)) local.set(f.path, f);
+  for (const f of vault.getFiles()) if (includeFile(f.path)) local.set(f.path, f);
   const remote = tree.files;
 
   const canonicalPaths = new Map<string, { path: string; file: boolean }>();
@@ -145,8 +154,8 @@ export async function runSync(
     });
   };
   for (const path of local.keys()) checkPath(path, true);
-  for (const path of tree.folders.keys()) if (path && inScope(path) && !isExcluded(path, rules, configDir)) checkPath(path, false);
-  for (const path of remote.keys()) if (inScope(path) && !isExcluded(path, rules, configDir)) checkPath(path, true);
+  for (const path of remoteFolders) checkPath(path, false);
+  for (const path of remote.keys()) checkPath(path, true);
 
   // ---- helpers ------------------------------------------------------------
   const record = async (path: string, r: RemoteFile, expected?: Snapshot) => {
@@ -157,6 +166,7 @@ export async function runSync(
   };
 
   const ensureRemoteParent = async (path: string): Promise<string> => {
+    await listed.confirmMissing?.(toRemote(path));
     const parts = toRemote(path).split("/").slice(0, -1);
     let cur = prefix;
     let parentId = tree.folders.get(prefix) as string;
@@ -172,12 +182,14 @@ export async function runSync(
     return parentId;
   };
 
-  const ensureLocalParent = async (path: string) => {
-    const parts = path.split("/").slice(0, -1);
+  const ensureLocalFolder = async (path: string) => {
+    if (!path) return;
     let cur = "";
-    for (const p of parts) {
+    for (const p of path.split("/")) {
       cur = cur ? `${cur}/${p}` : p;
-      if (!vault.getAbstractFileByPath(cur)) await vault.createFolder(cur);
+      const existing = vault.getAbstractFileByPath(cur);
+      if (existing instanceof TFile) throw new Error("The local path is a file: " + cur);
+      if (!existing) await vault.createFolder(cur);
     }
   };
 
@@ -185,7 +197,7 @@ export async function runSync(
     const existing = vault.getAbstractFileByPath(path);
     if (existing instanceof TFile) await vault.modifyBinary(existing, data);
     else {
-      await ensureLocalParent(path);
+      await ensureLocalFolder(path.split("/").slice(0, -1).join("/"));
       await vault.createBinary(path, data);
     }
   };
@@ -282,6 +294,7 @@ export async function runSync(
       else { await downloadLocal(path, r); await record(path, r); res.downloaded++; }
     } else if (l && !r) {
       if (s && settings.propagateDeletes && !localChangedSince(l, s)) {
+        await listed.confirmMissing?.(toRemote(path));
         await app.fileManager.trashFile(l); // removed in Drive -> remove here
         delete state[path];
         res.deletedLocal++;
@@ -360,8 +373,14 @@ export async function runSync(
     res.conflicts.push(path);
   };
 
+  // Folders with no files have no entry in the file pass below.
+  for (const path of remoteFolders) {
+    try { await ensureLocalFolder(path); }
+    catch (error) { res.errors.push(path + ": " + (error as Error).message); }
+  }
+
   // ---- main pass ----------------------------------------------------------
-  const paths = Array.from(new Set([...local.keys(), ...[...remote.keys()].filter(inScope), ...Object.keys(state).filter(inScope)])).sort();
+  const paths = Array.from(new Set([...local.keys(), ...remote.keys(), ...Object.keys(state).filter(includeFile)])).sort();
 
   const work = () => res.uploaded + res.downloaded + res.deletedLocal + res.deletedRemote + res.conflicts.length;
   let lastCheckpointWork = 0;
@@ -377,7 +396,6 @@ export async function runSync(
       lastCheckpointWork = work();
       lastCheckpointAt = Date.now();
     }
-    if (isExcluded(path, rules, configDir)) continue;
     if (android?.blockedPaths.has(path)) {
       res.errors.push(`${path}: interrupted transfer needs recovery before syncing`);
       continue;
@@ -415,6 +433,7 @@ export async function runSync(
         }
       } else if (l && !r) {
         if (s && settings.propagateDeletes && !localChangedSince(l, s)) {
+          await listed.confirmMissing?.(toRemote(path));
           await app.fileManager.trashFile(l); // deleted in Drive -> delete here
           delete state[path];
           res.deletedLocal++;

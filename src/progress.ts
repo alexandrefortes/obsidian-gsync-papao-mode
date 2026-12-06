@@ -1,3 +1,5 @@
+import type { ScanProgress } from './drive';
+
 export interface TransferProgress {
   phase: 'download' | 'upload' | 'compare' | 'install' | 'hash';
   path: string;
@@ -12,8 +14,16 @@ export class SyncProgress {
   private total = 0;
   private current: TransferProgress | null = null;
   private started = 0;
+  private scan: ScanProgress | null = null;
   constructor(private now: () => number = () => performance.now()) {}
+  preparing(progress: ScanProgress): boolean {
+    const changed = this.scan?.phase !== progress.phase;
+    this.scan = progress;
+    this.current = null;
+    return changed;
+  }
   files(done: number, total: number): void {
+    this.scan = null;
     if (done !== this.done) this.current = null;
     this.done = done;
     this.total = total;
@@ -25,6 +35,13 @@ export class SyncProgress {
     return changed;
   }
   text(): string {
+    if (this.scan?.phase === 'changes') {
+      return this.scan.pages ? `GSync: checked ${this.scan.pages} change page(s)…` : 'GSync: checking Drive changes…';
+    }
+    if (this.scan?.phase === 'folders') {
+      const { checked, discovered, reused } = this.scan;
+      return `GSync: ${checked}/${discovered} folders checked` + (reused ? ` · ${reused} cached` : '');
+    }
     const lines = [this.total ? `GSync: ${this.done}/${this.total} files checked` : 'GSync: preparing sync…'];
     const p = this.current;
     if (!p) return lines[0];

@@ -162,6 +162,7 @@ export async function runConfigSync(
     if (st) state[rel] = { remoteId: r.id, remoteRev: rev(r), localMtime: st.mtime, localSize: st.size };
   };
   const remoteParent = async (rel: string): Promise<string> => {
+    await tree.confirmMissing?.(rel);
     let parentId = rootId;
     let cur = "";
     for (const p of rel.split("/").slice(0, -1)) {
@@ -247,6 +248,7 @@ export async function runConfigSync(
         }
       } else if (hasLocal) {
         if (s && opts.propagateDeletes && !(await changedLocally(rel, s))) {
+          await tree.confirmMissing?.(rel);
           await adapter.remove(full(rel)); // removed on another device
           delete state[rel];
           res.deleted++;
@@ -256,7 +258,7 @@ export async function runConfigSync(
           res.uploaded++;
         }
       } else if (r) {
-        if (s && opts.propagateDeletes && rev(r) === s.remoteRev) {
+        if (s && opts.propagateDeletes && r.id === s.remoteId && rev(r) === s.remoteRev) {
           await drive.trash(r.id); // removed on this device
           delete state[rel];
           res.deleted++;
