@@ -14,7 +14,8 @@ This is a fork of **GSync by Dmitry Goncharenko (dg0988)**, distributed under th
 | The refresh token and OAuth client secret are saved in the plugin's vault settings. | The refresh token, client secret, and pending PKCE verifier use Obsidian SecretStorage. Each device signs in separately. |
 | Finds the destination by its path in Drive. | Links the folder by ID, Google account, and OAuth client. A rename preserves the link. The sync client checks ancestry before operations and respects Drive permissions for each action. |
 | Creates a local folder when downloading a file into it. | Also creates empty remote folders locally, subject to the same sync scope and exclusions. |
-| Lists the entire Drive folder tree one folder at a time on each sync. | Reads up to four folders in parallel, shows preparation progress and uses Drive changes to refresh affected folders on later syncs. |
+| Lists the entire Drive folder tree one folder at a time on each sync. | Skips excluded subtrees, reads up to four folders in parallel and shows preparation progress. Later syncs use Drive changes to refresh affected folders. |
+| Leaves excluded files on the device. | On Android, **Exclude** can free space by removing verified local copies. Removing the rule lets GSync download them again. |
 | Sync on startup, a 10-minute sync interval, and deletion propagation are enabled by default. | All three settings are off by default and can be enabled individually. |
 | Uses exclusion rules and a file size limit for ordinary vault files. | Also filters by file type. Markdown, audio, video and images are selected by default. |
 | Checks for a free conflict filename on Android. | Checks for a free conflict filename on all platforms. |
@@ -29,10 +30,25 @@ This is a fork of **GSync by Dmitry Goncharenko (dg0988)**, distributed under th
 - Only selected file types sync in the main folder and extra pairs. Other files, including PDFs, text files (`.txt`), Canvas and Bases files, stay in place on each side. GSync ignores them even when **Sync deletions** is on. Optional settings and plugin sync is separate.
 - The default file limit is 25 MiB. Set **Max file size (MB)** to `0` to remove it.
 - Ordinary file sync skips hidden paths, the vault configuration folder, Google-native documents, Drive shortcuts and matches for **Exclude**. Duplicate names or unsupported paths in Drive can stop a sync.
-- On Android, the next sync can free space for files matched by **Exclude**. It removes only previously synced, unchanged local files whose owned Drive copy is still at the original path and has the same SHA-256 checksum. Files with missing evidence, pending edits or unverifiable access stay on the phone. This never requests deletion from Drive and does not remove folders or untracked files. Removing the rule lets the phone download those files again, even with **Sync deletions** on. If the Drive copy is gone, the plugin reports it instead of propagating a deletion. Keep an independent backup.
 - If a note or attachment changes on both sides and the contents differ, the plugin keeps the local version and saves the Drive version as a conflict copy.
 - File comparisons support incremental hashing. Android transfers use staging and recovery for interrupted transfers.
 - With **Sync deletions** off, a file deleted on one side can be restored from the other on the next sync. Deletion sync applies to files. Deleting an empty folder locally does not remove it from Drive.
+
+### Exclude files and folders
+
+In GSync settings, enter one rule per line under **Exclude**. Paths start at the vault root, including for [extra folder pairs](#extra-folder-pairs). If the local folder `Projects` links to a Drive folder named `Work`, use `Projects/Archive/` to skip its archive.
+
+| Rule | Effect |
+| --- | --- |
+| `Projects/Archive/` | Skip this folder and its contents. GSync skips listing the folder's children in Drive. |
+| `draft.md` | Skip files with this exact name anywhere in the vault. |
+| `*.mp4` | Skip files with this extension, including `.MP4`. |
+
+**On Android, the next sync can permanently remove matching local copies without confirmation**, even when **Sync deletions** is off. This bypasses the trash. Keep an independent backup. To stop syncing an entire file type while keeping its local copies, turn it off under **File types to sync**.
+
+GSync removes a local file only if it previously synced the file, the local copy is unchanged and the same downloadable Drive file is still at its original path, owned by you, with matching size and SHA-256. GSync keeps folders, untracked files and files it cannot verify. This operation leaves the Drive copy untouched. Other platforms keep excluded files locally.
+
+To restore a local copy, remove the rule and run **Sync now**. GSync downloads the Drive copy again if it still meets the file type and size settings, even with **Sync deletions** on. If the Drive copy is missing, GSync warns you and keeps the record for a later sync.
 
 ## Authorization and trust boundaries
 
@@ -114,9 +130,9 @@ After you approve access, Google sends your browser to an HTTPS page. That page 
 
 Tap **Sync now** and keep Obsidian open. The notice shows the Drive change check, then folders checked, then files and transfers. The folder total grows as GSync discovers subfolders. **Cached** counts folders whose previous listing was reused. To reopen the notice during a sync, run **Show sync progress** from the command palette.
 
-The first sync on each device reads the full folder tree and can take a while. On later syncs, GSync reads the changes since the last complete listing and refreshes affected folders, including both ends of a move. It still checks local files and verifies Drive permissions before transfers. Interrupted listings do not advance the saved cursor. If a sync fails, retry **Sync now**.
+The first sync on each device scans the included folders and can take a while. On later syncs, GSync reads the changes since the last complete listing and refreshes affected folders, including both ends of a move. It still checks local files and verifies Drive permissions before transfers. Interrupted listings do not advance the saved cursor. If a sync fails, retry **Sync now**.
 
-Changing **File types to sync**, replacing the Google grant or losing the index triggers a fresh scan. To force a new scan while keeping file history, close Obsidian and remove only the `drive-index-*.cache` files in the plugin directory. **Reset sync history** also clears the records used to recognize changes and deletions.
+Changing the rules in **Exclude** or the selection under **File types to sync** triggers a fresh scan of the included folders. Replacing the Google grant or losing the index also triggers a fresh scan. To force a new scan while keeping file history, close Obsidian and remove only the `drive-index-*.cache` files in the plugin directory. **Reset sync history** also clears the records used to recognize changes and deletions.
 
 ### Find a sync error report
 
