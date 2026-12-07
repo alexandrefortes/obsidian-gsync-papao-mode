@@ -318,6 +318,107 @@ test('plugin reuses the local index after restart and rebuilds on filter and his
   } finally { next.onunload(); }
 });
 
+test('Exclude prunes Drive subtrees on cold and incremental scans and relists after rules change', async () => {
+  const f = linkedPairFixture({}, []);
+  Object.assign(f.plugin, { manifest: { dir: '.obsidian/plugins/gsync-papao-mode' } });
+  Object.assign(f.app.vault.adapter, { write: async (p: string, text: string) => f.local.put(p, text) });
+  f.app.fixtureData.settings = { ...f.app.fixtureData.settings, excludes: 'anexos/\nProjetos/Arquivo/\nThumbs.md\n*.png' } as any;
+  f.addFolder('attachments', 'anexos', 'mainFolder');
+  f.addFolder('deep', 'Fotos', 'attachments');
+  f.addFolder('projects', 'Projetos', 'mainFolder');
+  f.addFolder('archive', 'Arquivo', 'projects');
+  f.addFile('private', 'Nota.md', 'deep', 'attachments');
+  f.addFile('archived', 'Antiga.md', 'archive', 'archive');
+  f.addFile('visible', 'Aberta.md', 'projects', 'visible');
+  f.addFile('exact', 'Thumbs.md', 'projects', 'ignored by name');
+  f.addFile('extension', 'Imagem.PNG', 'projects', 'ignored by extension');
+  const request = (globalThis as any).requestUrlMock;
+  let changes: unknown[] = [];
+  let changesReads = 0;
+  (globalThis as any).requestUrlMock = (opts: { url: string }) => {
+    const path = new URL(opts.url).pathname;
+    if (path.endsWith('/changes/startPageToken')) return { status: 200, json: { startPageToken: 'A' } };
+    if (path.endsWith('/changes')) {
+      changesReads++;
+      return { status: 200, json: { changes, newStartPageToken: 'A' } };
+    }
+    return request(opts);
+  };
+  await f.plugin.onload();
+  try {
+    await f.plugin.sync(false);
+    assert.deepEqual(f.listed.splice(0), ['mainFolder', 'projects']);
+    assert.equal(f.local.text('Projetos/Aberta.md'), 'visible');
+    assert.equal(f.local.text('Projetos/Thumbs.md'), undefined);
+    assert.equal(f.local.text('Projetos/Imagem.PNG'), undefined);
+    assert.equal(f.local.text('anexos/Fotos/Nota.md'), undefined);
+    assert.equal(f.local.text('Projetos/Arquivo/Antiga.md'), undefined);
+    await f.plugin.sync(false);
+    assert.equal(changesReads, 1);
+    assert.deepEqual(f.listed.splice(0), []);
+    changes = [{ fileId: 'private', file: { parents: ['deep'] } }, { fileId: 'archive', file: { parents: ['projects'] } }];
+    await f.plugin.sync(false);
+    assert.deepEqual(f.listed.splice(0), ['projects']);
+    changes = [];
+    f.plugin.settings.excludes = 'Projetos/Arquivo/\nThumbs.md\n*.png';
+    await f.plugin.sync(false);
+    assert.deepEqual(f.listed.splice(0), ['mainFolder', 'attachments', 'projects', 'deep']);
+    assert.equal(f.local.text('anexos/Fotos/Nota.md'), 'attachments');
+    assert.equal(f.local.text('Projetos/Arquivo/Antiga.md'), undefined);
+    f.plugin.settings.excludes = 'anexos/\n' + f.plugin.settings.excludes;
+    await f.plugin.sync(false);
+    assert.deepEqual(f.listed.splice(0), ['mainFolder', 'projects']);
+    assert.equal(f.local.text('anexos/Fotos/Nota.md'), 'attachments');
+    assert.deepEqual(f.uploads, []);
+  } finally { f.plugin.onunload(); }
+});
+
+test('extra pair pruning uses vault paths and skips excluded pair roots', async () => {
+  const f = linkedPairFixture({}, [
+    { id: '00000000-0000-4000-8000-000000000001', local: 'Projetos', remote: 'pairRoot', remoteById: true },
+    { id: '00000000-0000-4000-8000-000000000002', local: 'anexos', remote: 'pairIgnored', remoteById: true },
+  ]);
+  f.app.fixtureData.settings = { ...f.app.fixtureData.settings, excludes: 'Projetos/Arquivo/\nanexos/\nname.md\n*.png\nLabels' } as any;
+  f.addFolder('pairRoot', 'Remote work', 'myDriveRoot');
+  f.addFolder('pairIgnored', 'Remote attachments', 'myDriveRoot');
+  f.addFolder('archive', 'Arquivo', 'pairRoot');
+  f.addFolder('labels', 'Labels', 'pairRoot');
+  f.addFolder('media', 'Media.png', 'pairRoot');
+  f.addFile('archived', 'Note.md', 'archive', 'excluded');
+  f.addFile('named', 'name.md', 'pairRoot', 'ignored');
+  f.addFile('visible', 'Visible.md', 'pairRoot', 'ok');
+  f.addFile('label', 'Label.md', 'labels', 'basename rule does not exclude descendants');
+  f.addFile('asset', 'Asset.md', 'media', 'extension rule does not exclude descendants');
+  await f.plugin.onload();
+  try {
+    await f.plugin.sync(false);
+    assert.deepEqual(f.listed, ['mainFolder', 'pairRoot', 'labels', 'media']);
+    assert.equal(f.local.text('Projetos/Visible.md'), 'ok');
+    assert.equal(f.local.text('Projetos/Arquivo/Note.md'), undefined);
+    assert.equal(f.local.text('Projetos/name.md'), undefined);
+    assert.ok(f.local.text('Projetos/Labels/Label.md'));
+    assert.ok(f.local.text('Projetos/Media.png/Asset.md'));
+  } finally { f.plugin.onunload(); }
+});
+
+test('excluding a previously synced subtree protects missing files and leaves history intact in both directions', async () => {
+  const v = fakeVault({ 'anexos/Local.md': 'keep local' });
+  const d = fakeDrive({ 'Notes/anexos/Remote.md': 'keep remote' });
+  const scope = { localPrefix: '', remoteRootId: 'Notes', otherPrefixes: [], readOnly: false };
+  const state: SyncState = {
+    'anexos/Local.md': { remoteId: 'missing', remoteRev: '1', localMtime: v.data.get('anexos/Local.md')!.mtime, localSize: 10 },
+    'anexos/Remote.md': { remoteId: 'f1', remoteRev: 'f1v1', localMtime: 0, localSize: 11 },
+    'anexos/etc/Gone.md': { remoteId: 'gone', remoteRev: '1', localMtime: 0, localSize: 1 },
+  };
+  const before = structuredClone(state);
+  const res = await runSync(v.app as any, d.drive as any, { ...settings, excludes: 'anexos/' }, state, hooks, scope);
+  assert.deepEqual(res.errors, []);
+  assert.equal(res.deletedLocal + res.deletedRemote, 0);
+  assert.equal(v.text('anexos/Local.md'), 'keep local');
+  assert.equal(d.text('Notes/anexos/Remote.md'), 'keep remote');
+  assert.deepEqual(state, before);
+});
+
 test('ignored Drive duplicates and invalid file names do not block supported files', async () => {
   const f = linkedPairFixture({}, []);
   f.addFile('a', 'Report.pdf', 'mainFolder', 'A');

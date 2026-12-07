@@ -9,6 +9,7 @@ import { hashLocalFile, validSha256 } from "./checksum";
 import { sameRemoteVersion } from "./remote-metadata";
 import { isLogPath } from "./sync-log";
 import { fileTypeFilter } from "./file-types";
+import { excludeFilter } from "./excludes";
 
 /** What both sides looked like the last time this path was in sync. */
 export interface SyncRecord {
@@ -53,26 +54,6 @@ export interface SyncHooks {
 
 const rev = (f: RemoteFile) => f.md5Checksum ?? f.modifiedTime;
 
-function parseExcludes(raw: string): string[] {
-  return raw
-    .split("\n")
-    .map((s) => s.trim())
-    .filter((s) => s && !s.startsWith("#"));
-}
-
-function isExcluded(path: string, rules: string[], configDir: string): boolean {
-  // Never touch the vault config folder (usually .obsidian, but user-configurable)
-  // or any hidden file/folder (.trash, .git ...) on either side.
-  if (configDir && (path === configDir || path.startsWith(configDir + "/"))) return true;
-  if (path.split("/").some((seg) => seg.startsWith("."))) return true;
-  const name = path.split("/").pop() ?? path;
-  return rules.some((r) => {
-    if (r.startsWith("*.")) return path.toLowerCase().endsWith(r.slice(1).toLowerCase());
-    if (r.endsWith("/")) return path.startsWith(r);
-    return path === r || name === r || path.startsWith(r + "/");
-  });
-}
-
 function sameBytes(a: ArrayBuffer, b: ArrayBuffer): boolean {
   if (a.byteLength !== b.byteLength) return false;
   const x = new Uint8Array(a);
@@ -114,15 +95,20 @@ export async function runSync(
   const toRemote = (path: string) => (prefix ? path.slice(prefix.length + 1) : path);
   const toVault = (rel: string) => (prefix ? (rel ? `${prefix}/${rel}` : prefix) : rel);
   const maxBytes = Math.max(0, settings.maxFileSizeMB) * 1024 * 1024;
-  const rules = parseExcludes(settings.excludes);
   const configDir = vault.configDir;
+  const exclude = excludeFilter(settings.excludes, configDir);
+  if (prefix && exclude.subtree(prefix)) return res;
   const allowed = fileTypeFilter(settings.fileTypes);
-  const includeFile = (path: string) => allowed(path) && inScope(path) && !isExcluded(path, rules, configDir);
+  const includeFile = (path: string) => allowed(path) && inScope(path) && !exclude.path(path);
   const android = Platform.isAndroidApp ? new AndroidFiles(vault.adapter, configDir) : null;
   if (android) res.warnings.push(...await android.recover());
 
   const rootId = scope.remoteRootId;
-  const listed: RemoteTree = await drive.listTree(rootId, !prefix, allowed);
+  const listed: RemoteTree = await drive.listTree(rootId, !prefix, allowed, {
+    key: JSON.stringify([prefix, exclude.key]),
+    subtree: (rel) => exclude.subtree(toVault(rel)),
+    file: (rel) => exclude.path(toVault(rel)),
+  });
   res.warnings.push(...listed.warnings);
   // Re-key the Drive listing by vault path, so the rest of the engine works in vault paths.
   const tree: RemoteTree = { files: new Map(), folders: new Map(), warnings: listed.warnings };
@@ -132,7 +118,7 @@ export async function runSync(
   }
   for (const [rel, id] of listed.folders) tree.folders.set(toVault(rel), id);
   const remoteFolders = [...tree.folders.keys()].filter((path) =>
-    path && inScope(path) && !isExcluded(path, rules, configDir) && !isExcluded(path + "/", rules, configDir));
+    path && inScope(path) && !exclude.path(path) && !exclude.path(path + "/"));
 
   const local = new Map<string, TFile>();
   for (const f of vault.getFiles()) if (includeFile(f.path)) local.set(f.path, f);

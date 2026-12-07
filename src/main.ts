@@ -1,3 +1,4 @@
+import { excludeFilter } from "./excludes";
 import { Notice, type ObsidianProtocolData, Platform, Plugin } from "obsidian";
 import { exchangeCode, isPendingValid, prepareSignIn, type PreparedSignIn, PROTOCOL_ACTION, refreshAccessToken, SCOPE, validRedirect } from "./auth";
 import { Credentials } from "./credentials";
@@ -409,6 +410,7 @@ export default class GSyncPlugin extends Plugin {
     const exclusivePrefixes = configuredPairs.map((p) => p.local).filter(safeLocal);
     const overlaps = (path: string, other: string) =>
       !!path && !!other && (underPrefix(pathKey(path), pathKey(other)) || underPrefix(pathKey(other), pathKey(path)));
+    const exclude = excludeFilter(s.excludes, this.app.vault.configDir);
     const pairs = configuredPairs.filter((p) => {
       const valid = safeLocal(p.local) && (p.remoteById ? validDriveId(p.remote) : p.remote.split("/").every(safePathSegment)) &&
         !configuredPairs.some((q) => q.id !== p.id &&
@@ -422,6 +424,7 @@ export default class GSyncPlugin extends Plugin {
     const externalClients = await this.#openExternalPairs(drive, rootId, pairs, total.errors, newClient);
     let pairsRoot: string | undefined;
     for (const pair of pairs) {
+      if (exclude.subtree(pair.local)) continue;
       const pairDrive = pair.remoteById ? externalClients.get(pair.id) : drive;
       if (!pairDrive) continue;
       try {

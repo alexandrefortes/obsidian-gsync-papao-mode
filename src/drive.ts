@@ -37,6 +37,12 @@ export interface RemoteTree {
   confirmMissing?: (path: string) => Promise<void>;
 }
 
+interface ScanExcludes {
+  key: string;
+  subtree: (path: string) => boolean;
+  file: (path: string) => boolean;
+}
+
 interface FileList {
   files: DriveItem[];
   nextPageToken?: string;
@@ -292,17 +298,19 @@ export class DriveClient {
     return { token, children: new Map() };
   }
 
-  async listTree(rootId: string, vaultRoot = false, includeFile?: (name: string) => boolean): Promise<RemoteTree> {
+  async listTree(rootId: string, vaultRoot = false, includeFile?: (name: string) => boolean, excludes?: ScanExcludes): Promise<RemoteTree> {
     if (!this.#rootId || (rootId !== this.#rootId && !this.#parents.has(rootId))) {
       throw new Error("The Drive item is outside this vault's sync folder.");
     }
-    const mode = vaultRoot ? "vault" : includeFile ? "pair" : "settings";
+    const kind = vaultRoot ? "vault" : includeFile ? "pair" : "settings";
+    const mode = excludes ? JSON.stringify([kind, "excludes-v1", excludes.key]) : kind;
     const index = await this.#prepareIndex(rootId, mode);
     const snapshot = new Map<string, DriveItem[]>();
     const files = new Map<string, RemoteFile>();
     const folders = new Map<string, string>([["", rootId]]);
     const queue: [string, string][] = [["", rootId]];
     const seen = new Set([rootId]);
+    const excludedNames = new Map<string, Set<string>>();
     let checked = 0, reused = 0;
     const report = () => this.scanProgress?.({ phase: "folders", checked, discovered: queue.length, reused });
     const visit = (prefix: string, id: string, children: DriveItem[]) => {
@@ -328,10 +336,17 @@ export class DriveClient {
         }
         names.set(key, item.name);
         seen.add(item.id);
+        retained.push(item);
+        const folder = item.mimeType === FOLDER_MIME;
+        if (excludes && (folder ? excludes.subtree(path) : excludes.file(path))) {
+          let blocked = excludedNames.get(id);
+          if (!blocked) { blocked = new Set(); excludedNames.set(id, blocked); }
+          blocked.add(key);
+          continue;
+        }
         this.#remember(item, id);
         this.#listed.set(item.id, item);
-        retained.push(item);
-        if (item.mimeType === FOLDER_MIME) {
+        if (folder) {
           folders.set(path, item.id);
           queue.push([path, item.id]);
         } else {
@@ -368,13 +383,15 @@ export class DriveClient {
     // while Drive is still reporting a previous upload.
     const verified = new Map<string, Set<string>>();
     const confirmMissing = async (path: string) => {
-      if (!reused) return;
       let parent = rootId, prefix = "";
       for (const name of path.split("/")) {
         prefix = prefix ? prefix + "/" + name : name;
         const child = folders.get(prefix);
         if (child) { parent = child; continue; }
-        if (index?.children.has(parent)) {
+        if (excludedNames.get(parent)?.has(pathKey(name))) {
+          throw new Error("An excluded Drive item occupies this path. Sync stopped.");
+        }
+        if (reused && index?.children.has(parent)) {
           let names = verified.get(parent);
           if (!names) {
             names = new Set((await this.#listChildren(parent)).map(item => pathKey(item.name)));
