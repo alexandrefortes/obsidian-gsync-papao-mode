@@ -43,11 +43,14 @@ export interface SyncScope {
   otherPrefixes: string[];
   /** The user can only view this Drive folder: never upload or delete there. */
   readOnly: boolean;
+  evictionRemotePrefix?: string;
+  localEvictions?: SyncState;
 }
 
 export interface SyncHooks {
   /** Persist state mid-sync so a crash doesn't lose finished work. */
   checkpoint: () => Promise<void>;
+  mayEvict?: (path: string) => boolean;
   transfer?: (progress: TransferProgress) => void;
   progress: (done: number, total: number, transferred: number) => void;
 }
@@ -97,13 +100,66 @@ export async function runSync(
   const maxBytes = Math.max(0, settings.maxFileSizeMB) * 1024 * 1024;
   const configDir = vault.configDir;
   const exclude = excludeFilter(settings.excludes, configDir);
-  if (prefix && exclude.subtree(prefix)) return res;
   const allowed = fileTypeFilter(settings.fileTypes);
   const includeFile = (path: string) => allowed(path) && inScope(path) && !exclude.path(path);
   const android = Platform.isAndroidApp ? new AndroidFiles(vault.adapter, configDir) : null;
   if (android) res.warnings.push(...await android.recover());
 
   const rootId = scope.remoteRootId;
+  const evictions = scope.localEvictions;
+  if (android && hooks.mayEvict && evictions) {
+    for (const file of vault.getFiles()) {
+      const path = file.path;
+      if (!includeEviction(path)) continue;
+      const existing = Object.prototype.hasOwnProperty.call(state, path) ? state[path] : undefined;
+      const priorEviction = Object.prototype.hasOwnProperty.call(evictions, path) ? evictions[path] : undefined;
+      const previous = existing ?? priorEviction;
+      if (!previous) continue;
+      try {
+        const before = await vault.adapter.stat(path);
+        if (!before || before.type !== "file" || before.mtime !== previous.localMtime || before.size !== previous.localSize ||
+          (maxBytes > 0 && before.size > maxBytes)) continue;
+        const relative = toRemote(path);
+        const remotePath = scope.evictionRemotePrefix ? scope.evictionRemotePrefix + "/" + relative : relative;
+        const remote = await drive.verifyExcludedCopy(rootId, remotePath, previous.remoteId);
+        if (!validSha256(remote.sha256Checksum) || remote.size !== String(before.size)) continue;
+        const digest = await hashLocalFile(vault.adapter, path, bytes =>
+          hooks.transfer?.({ phase: "hash", path, bytes, total: before.size }));
+        if (digest !== remote.sha256Checksum.toLowerCase() || !includeEviction(path)) continue;
+        // Move history out of the deletion-aware table before touching the device.
+        // An older build will see an untracked remote file, not a local deletion.
+        evictions[path] = previous;
+        delete state[path];
+        try { await hooks.checkpoint(); }
+        catch (error) {
+          if (existing) state[path] = existing;
+          if (priorEviction) evictions[path] = priorEviction;
+          else delete evictions[path];
+          throw error;
+        }
+        const fresh = await drive.verifyExcludedCopy(rootId, remotePath, previous.remoteId);
+        if (!sameRemoteVersion(remote, fresh) || fresh.sha256Checksum !== remote.sha256Checksum || fresh.size !== remote.size) {
+          throw new Error("The Drive copy changed; the local file was kept.");
+        }
+        await assertLocalUnchanged(vault.adapter, path, before);
+        if (includeEviction(path) && vault.getAbstractFileByPath(path) === file) {
+          // A local trash folder would keep consuming the storage the user asked to free.
+          await vault.delete(file);
+        }
+      } catch (error) {
+        res.warnings.push(path + ": local-only removal skipped or interrupted. " + (error as Error).message);
+      }
+    }
+  }
+  if (prefix && exclude.subtree(prefix)) return res;
+
+  function includeEviction(path: string): boolean {
+    return !!path && path !== prefix && inScope(path) && allowed(path) &&
+      path.split("/").every(safePathSegment) &&
+      !(configDir && underPrefix(path, configDir)) && exclude.path(path) &&
+      hooks.mayEvict?.(path) === true && !android?.blockedPaths.has(path);
+  }
+
   const listed: RemoteTree = await drive.listTree(rootId, !prefix, allowed, {
     key: JSON.stringify([prefix, exclude.key]),
     subtree: (rel) => exclude.subtree(toVault(rel)),
@@ -149,6 +205,7 @@ export async function runSync(
     if (expected !== undefined && !sameStat(expected, st)) throw new Error("Local file changed before recording sync; retry sync");
     if (!st) return;
     state[path] = { remoteId: r.id, remoteRev: rev(r), localMtime: st.mtime, localSize: st.size };
+    if (evictions) delete evictions[path];
   };
 
   const ensureRemoteParent = async (path: string): Promise<string> => {
@@ -366,7 +423,8 @@ export async function runSync(
   }
 
   // ---- main pass ----------------------------------------------------------
-  const paths = Array.from(new Set([...local.keys(), ...remote.keys(), ...Object.keys(state).filter(includeFile)])).sort();
+  const trackedPaths = [...Object.keys(state), ...Object.keys(evictions ?? {})].filter(includeFile);
+  const paths = Array.from(new Set([...local.keys(), ...remote.keys(), ...trackedPaths])).sort();
 
   const work = () => res.uploaded + res.downloaded + res.deletedLocal + res.deletedRemote + res.conflicts.length;
   let lastCheckpointWork = 0;
@@ -393,7 +451,26 @@ export async function runSync(
         res.skipped.push(path);
         continue;
       }
-      const s = state[path];
+      const evicted = evictions?.[path];
+      const s = evicted ?? state[path];
+      // A local eviction is not a tombstone, even after restarting or unexcluding.
+      if (evicted) {
+        if (!r) {
+          res.warnings.push(path + ": the previously evicted Drive copy is missing; no deletion was propagated.");
+          continue;
+        }
+        if (!l) {
+          await downloadLocal(path, r);
+          await record(path, r);
+          res.downloaded++;
+          continue;
+        }
+        if (!localChangedSince(l, evicted) && rev(r) === evicted.remoteRev && r.id === evicted.remoteId) {
+          state[path] = evicted;
+          if (evictions) delete evictions[path];
+          continue;
+        }
+      }
 
       if (scope.readOnly) {
         await syncReadOnly(path, l, r, s);

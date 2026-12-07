@@ -19,6 +19,7 @@ interface PluginData {
   historyKey: string;
   state: SyncState;
   pairStates: Record<string, SyncState>;
+  localEvictions?: Record<string, SyncState>;
   configState: SyncState;
   syncInProgress: boolean;
   indexEpoch?: string;
@@ -34,6 +35,7 @@ export default class GSyncPlugin extends Plugin {
   #state: SyncState = {};
   #pairStates: Record<string, SyncState> = {};
   #configState: SyncState = {};
+  #localEvictions: Record<string, SyncState> = {};
   #credentials!: Credentials;
   #accessToken = "";
   #expiresAt = 0;
@@ -61,6 +63,7 @@ export default class GSyncPlugin extends Plugin {
       if (typeof data.indexEpoch === "string") this.#indexEpoch = data.indexEpoch;
       this.#state = data.state ?? {};
       this.#pairStates = data.pairStates ?? {};
+      this.#localEvictions = data.localEvictions ?? {};
       this.#configState = data.configState ?? {};
       this.#interruptedLastTime = data.syncInProgress === true;
     }
@@ -106,6 +109,7 @@ export default class GSyncPlugin extends Plugin {
         indexEpoch: this.#indexEpoch,
         state: this.#state,
         pairStates: this.#pairStates,
+        localEvictions: this.#localEvictions,
         configState: this.#configState,
         syncInProgress: this.#interruptedLastTime || this.#syncInProgress,
       } satisfies PluginData));
@@ -278,6 +282,7 @@ export default class GSyncPlugin extends Plugin {
     this.#indexEpoch = crypto.randomUUID();
     this.#state = {};
     this.#pairStates = {};
+    this.#localEvictions = {};
     this.#configState = {};
     this.#interruptedLastTime = false;
   }
@@ -291,9 +296,12 @@ export default class GSyncPlugin extends Plugin {
 
   #clearPairHistory(id: string, ...localPaths: string[]) {
     delete this.#pairStates[id];
+    delete this.#localEvictions[id];
     const prefixes = localPaths.filter(Boolean).map(pathKey);
-    for (const path of Object.keys(this.#state)) {
-      if (prefixes.some((prefix) => underPrefix(pathKey(path), prefix))) delete this.#state[path];
+    for (const records of [this.#state, this.#localEvictions.main ?? {}]) {
+      for (const path of Object.keys(records)) {
+        if (prefixes.some((prefix) => underPrefix(pathKey(path), prefix))) delete records[path];
+      }
     }
   }
 
@@ -395,6 +403,10 @@ export default class GSyncPlugin extends Plugin {
     };
     const hooks = {
       checkpoint: () => this.saveAll(),
+      mayEvict: (path: string) => !this.#unloaded &&
+        historyKey(s) === historyKey(this.settings) &&
+        JSON.stringify(s.pairs) === JSON.stringify(this.settings.pairs) &&
+        excludeFilter(this.settings.excludes, this.app.vault.configDir).path(path),
       progress: (done: number, count: number, transferred: number) => {
         this.#activeProgress?.files(done, count);
         this.#renderProgress(done === count, transferred > 0 || !quiet);
@@ -420,11 +432,13 @@ export default class GSyncPlugin extends Plugin {
     });
     add(await runSync(this.app, drive, s, this.#state, hooks, {
       localPrefix: "", remoteRootId: rootId, otherPrefixes: exclusivePrefixes, readOnly: false,
+      localEvictions: this.#localEvictions.main ??= {},
     }));
     const externalClients = await this.#openExternalPairs(drive, rootId, pairs, total.errors, newClient);
     let pairsRoot: string | undefined;
     for (const pair of pairs) {
-      if (exclude.subtree(pair.local)) continue;
+      const excluded = exclude.subtree(pair.local);
+      if (excluded && !Platform.isAndroidApp) continue;
       const pairDrive = pair.remoteById ? externalClients.get(pair.id) : drive;
       if (!pairDrive) continue;
       try {
@@ -432,13 +446,18 @@ export default class GSyncPlugin extends Plugin {
           throw new Error("The local folder pair path is a file.");
         }
         let pairFolder = pair.remote;
-        if (!pair.remoteById) {
+        let evictionRemotePrefix: string | undefined;
+        if (excluded && !pair.remoteById) {
+          pairFolder = rootId;
+          evictionRemotePrefix = PAIRS_FOLDER + "/" + pair.remote;
+        } else if (!pair.remoteById) {
           pairsRoot ??= await drive.ensureChildFolder(rootId, PAIRS_FOLDER);
           pairFolder = pairsRoot;
           for (const name of pair.remote.split("/")) pairFolder = await drive.ensureChildFolder(pairFolder, name);
         }
         add(await runSync(this.app, pairDrive, s, this.#pairStates[pair.id] ??= {}, hooks, {
-          localPrefix: pair.local, remoteRootId: pairFolder, otherPrefixes: [], readOnly: false,
+          localPrefix: pair.local, remoteRootId: pairFolder, otherPrefixes: [], readOnly: false, evictionRemotePrefix,
+          localEvictions: this.#localEvictions[pair.id] ??= {},
         }));
       } catch (error) {
         total.errors.push(pair.local + ": " + (error as Error).message);

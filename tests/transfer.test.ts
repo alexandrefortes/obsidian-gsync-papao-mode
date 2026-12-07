@@ -132,7 +132,7 @@ test('incomplete or mismatched ranges fail instead of saving corrupted data',asy
 });
 
 import { runSync } from '../src/sync';
-import { TFile } from 'obsidian';
+import { Platform, TFile } from 'obsidian';
 async function syncFixture(initial?: Uint8Array) {
  const {adapter,files}=makeFiles(); if(initial)await adapter.writeBinary('note.png',initial.slice().buffer);
  const local=initial?Object.assign(new TFile(),{path:'note.png',stat:await adapter.stat('note.png')}):null;
@@ -148,6 +148,138 @@ async function syncFixture(initial?: Uint8Array) {
 }
 const settings={remoteFolder:'root',maxFileSizeMB:0,excludes:'',propagateDeletes:false} as any;
 const hooks={checkpoint:async()=>{},progress:()=>{}};
+async function evictionFixture(path = 'anexos/note.png') {
+ const payload = new Uint8Array([1, 2, 3]);
+ const f = await syncFixture();
+ await f.adapter.writeBinary(path, payload.buffer);
+ const file = Object.assign(new TFile(), {path, stat: await f.adapter.stat(path)});
+ const state: import('../src/sync').SyncState = {
+  [path]: {remoteId: 'test', remoteRev: 'old', localMtime: file.stat.mtime, localSize: file.stat.size},
+ };
+ const evictions: typeof state = {};
+ let checkpointed: typeof state = {};
+ let checkpointedState: typeof state = {};
+ let localDeletes = 0, remoteDeletes = 0, listings = 0;
+ const verified: string[] = [];
+ const copy = {...remote, name: 'note.png', size: '3', sha256Checksum: sha256Of(payload)};
+ const rel = path.slice(path.lastIndexOf('/') + 1);
+ const scope = {localPrefix: path.slice(0, path.lastIndexOf('/')), remoteRootId: 'root', otherPrefixes: [], readOnly: false, localEvictions: evictions};
+ const vault = {
+  ...f.vault,
+  getFiles: () => f.adapter.files.has(path) ? [file] : [],
+  getAbstractFileByPath: (p: string) => p === path && f.adapter.files.has(path) ? file : f.adapter.dirs.has(p) ? {} : null,
+  delete: async (target: TFile) => {
+   assert.equal(target, file);
+   assert.equal(checkpointed[path]?.remoteId, 'test', 'durable marker must exist before deletion');
+   assert.equal(checkpointedState[path], undefined, 'older builds must not see a deletion-aware record');
+   localDeletes++;
+   await f.adapter.remove(path);
+  },
+ };
+ const drive = {
+  ...f.drive,
+  verifyExcludedCopy: async (root: string, remotePath: string, id: string) => {
+   assert.equal(root, 'root');
+   assert.equal(id, 'test');
+   verified.push(remotePath);
+   return {...copy};
+  },
+  listTree: async () => {
+   listings++;
+   return {files: new Map([[rel, copy]]), folders: new Map([['', 'root']]), warnings: []};
+  },
+  downloadChunks: () => sourceOf(payload),
+  trash: async () => { remoteDeletes++; throw new Error('unexpected remote deletion'); },
+ };
+ const options = {...hooks, mayEvict: () => true, checkpoint: async () => { checkpointed = structuredClone(evictions); checkpointedState = structuredClone(state); }};
+ const run = (excludes: string, active = true, sc = scope) => runSync(
+  {vault} as any, drive as any, {...settings, excludes, propagateDeletes: true}, state,
+  active ? options : hooks, sc);
+ return {...f, drive, vault, state, evictions, copy, options, run, verified, path, payload, scope,
+  counts: () => ({localDeletes, remoteDeletes, listings}),
+  reset: () => { delete evictions[path]; Object.assign(evictions, structuredClone(checkpointed)); }};
+}
+
+test('Android exclusion evicts only the local copy; an unexcluded path is restored with deletions enabled', async () => {
+ const f = await evictionFixture();
+ try {
+  const removed = await f.run('anexos/');
+  assert.deepEqual(removed.warnings, []);
+  assert.equal(await f.adapter.exists(f.path), false);
+  assert.deepEqual(f.verified, ['note.png', 'note.png']);
+  assert.deepEqual(f.counts(), {localDeletes: 1, remoteDeletes: 0, listings: 0});
+  f.reset();
+  assert.equal(f.evictions[f.path]?.remoteId, 'test');
+  assert.equal((await f.run('')).downloaded, 1);
+  assert.deepEqual(f.adapter.files.get(f.path), f.payload);
+  assert.equal(f.evictions[f.path], undefined);
+  assert.equal(f.state[f.path].remoteId, 'test');
+  assert.equal(f.counts().remoteDeletes, 0);
+ } finally { f.restore(); }
+});
+
+test('Android eviction fails closed on missing proof, unsynced edits, checkpoint failure, or remote changes', async () => {
+ for (const mode of ['sha missing', 'different bytes', 'local edit', 'unsynced', 'write failure', 'remote changed', 'rule removed', 'late local edit']) {
+  const f = await evictionFixture('Projetos/note.png');
+  try {
+   if (mode === 'sha missing') f.copy.sha256Checksum = undefined as any;
+   if (mode === 'different bytes') f.copy.sha256Checksum = '0'.repeat(64);
+   if (mode === 'unsynced') delete f.state[f.path];
+   if (mode === 'local edit') await f.adapter.write(f.path, 'edited');
+   if (mode === 'write failure') f.options.checkpoint = async () => { throw new Error('disk full'); };
+   if (mode === 'remote changed' || mode === 'late local edit') {
+    const verify = f.drive.verifyExcludedCopy;
+    f.drive.verifyExcludedCopy = async (...args) => {
+     const file = await verify(...args);
+     if (f.verified.length < 2) return file;
+     if (mode === 'remote changed') return {...file, version: '2'};
+     await f.adapter.write(f.path, 'edited during check');
+     return file;
+    };
+   }
+   if (mode === 'rule removed') {
+    const checkpoint = f.options.checkpoint;
+    f.options.checkpoint = async () => { await checkpoint(); f.options.mayEvict = () => false; };
+   }
+   await f.run('*.PNG');
+   assert.equal(await f.adapter.exists(f.path), true, mode);
+   assert.equal(f.counts().localDeletes + f.counts().remoteDeletes, 0, mode);
+  } finally { f.restore(); }
+ }
+});
+
+test('eviction is Android-only and can verify a pair rooted under the linked vault', async () => {
+ const f = await evictionFixture('Projetos/note.png');
+ try {
+  const scope = {...f.scope, evictionRemotePrefix: '.gsync-papao-pairs/Remoto'};
+  const old = Platform.isAndroidApp;
+  (Platform as {isAndroidApp: boolean}).isAndroidApp = false;
+  try { await f.run('Projetos/', true, scope); }
+  finally { (Platform as {isAndroidApp: boolean}).isAndroidApp = old; }
+  assert.equal(await f.adapter.exists(f.path), true);
+  assert.deepEqual(f.verified, []);
+  await f.run('Projetos/', true, scope);
+  assert.deepEqual(f.verified, [
+   '.gsync-papao-pairs/Remoto/note.png', '.gsync-papao-pairs/Remoto/note.png',
+  ]);
+  assert.equal(f.counts().localDeletes, 1);
+  assert.equal(f.counts().remoteDeletes, 0);
+ } finally { f.restore(); }
+});
+
+test('a missing remote copy after local eviction keeps the marker and does not upload or trash', async () => {
+ const f = await evictionFixture();
+ try {
+  await f.run('anexos/');
+  f.drive.listTree = async () => ({files: new Map(), folders: new Map([['', 'root']]), warnings: []});
+  const result = await f.run('');
+  assert.match(result.warnings[0], /Drive copy is missing/);
+  assert.equal(f.evictions[f.path]?.remoteId, 'test');
+  assert.equal(f.uploaded.length, 0);
+  assert.equal(f.counts().remoteDeletes, 0);
+ } finally { f.restore(); }
+});
+
 test('first sync with identical existing copy compares streams and records state',async()=>{
  const f=await syncFixture(bytes);const state:any={};
  try{const result=await runSync({vault:f.vault} as any,f.drive as any,settings,state,hooks);assert.deepEqual(result.errors,[]);assert.equal(f.uploaded.length,0);assert.equal(state['note.png'].remoteId,'test');assert.equal(f.adapter.files.size,1);}finally{f.restore();}

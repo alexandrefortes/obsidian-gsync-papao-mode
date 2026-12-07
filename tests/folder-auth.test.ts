@@ -115,6 +115,18 @@ function driveFixture() {
   return { drive, items, requests };
 }
 
+test("excluded copy verification reads exact paths without listing or granting mutation access", async () => {
+  const { drive, requests, items } = driveFixture();
+  items.set(note.id, { ...note, ownedByMe: true });
+  await drive.openVaultFolder(vault.id);
+  assert.equal((await drive.verifyExcludedCopy(vault.id, "Notes/Note.md", note.id)).id, note.id);
+  assert.ok(requests.every((r) => r.method === "GET" && !r.search.includes("q=")));
+  await assert.rejects(drive.trash(note.id), /outside/);
+  await assert.rejects(drive.verifyExcludedCopy(vault.id, "Notes/note.md", note.id), /synced path/);
+  items.set(note.id, { ...note, ownedByMe: true, trashed: true });
+  await assert.rejects(drive.verifyExcludedCopy(vault.id, "Notes/Note.md", note.id), /trash/);
+});
+
 test("an existing vault accepts files and empty folders created outside the app and restricts sync to its tree", async () => {
   const { drive, requests, items } = driveFixture();
   assert.equal(await drive.accountId(), "my-account");

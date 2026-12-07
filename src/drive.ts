@@ -212,6 +212,28 @@ export class DriveClient {
     return item;
   }
 
+  async verifyExcludedCopy(rootId: string, path: string, id: string): Promise<RemoteFile> {
+    if (!this.#rootId || (rootId !== this.#rootId && !this.#parents.has(rootId))) {
+      throw new Error("The excluded path is outside the linked Drive folder.");
+    }
+    const file = await this.#metadata(id);
+    if (typeof file.mimeType !== "string" || file.mimeType.startsWith("application/vnd.google-apps.") ||
+      file.ownedByMe !== true || file.capabilities?.canDownload !== true) {
+      throw new Error("The excluded Drive copy is not a downloadable file.");
+    }
+    let item = file;
+    for (const name of path.split("/").reverse()) {
+      if (item.id === rootId || item.name !== name || item.parents?.length !== 1) {
+        throw new Error("The excluded Drive copy is no longer at the synced path.");
+      }
+      item = await this.#metadata(item.parents[0]);
+      if (item.mimeType !== FOLDER_MIME) throw new Error("The excluded Drive parent is not a folder.");
+    }
+    if (item.id !== rootId) throw new Error("The excluded Drive copy is outside the sync destination.");
+    await this.#member(rootId, true, "canListChildren");
+    return file;
+  }
+
   async #listChildren(folderId: string): Promise<DriveItem[]> {
     await this.#member(folderId, true, "canListChildren");
     const out: DriveItem[] = [];
