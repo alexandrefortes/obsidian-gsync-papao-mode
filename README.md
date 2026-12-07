@@ -64,8 +64,8 @@ SecretStorage keeps secrets outside the vault's plugin data file. Other code run
 
 Requires **Obsidian 1.12.3 or newer**.
 
-1. Get `main.js` and `manifest.json` from the same build. To [build locally](#development), run `npm ci` and `npm run build` in the plugin directory. This generates `main.js` next to the existing `manifest.json`.
-2. In the destination vault, create `.obsidian/plugins/gsync-papao-mode/` if needed. Copy only those two files into it.
+1. Download the [installation ZIP](https://github.com/alexandrefortes/obsidian-gsync-papao-mode/releases/download/1.3.0/gsync-papao-mode-1.3.0.zip) and extract it into your vault's `.obsidian/plugins/` directory. You can also download `main.js` and `manifest.json` separately from [the same release](https://github.com/alexandrefortes/obsidian-gsync-papao-mode/releases/tag/1.3.0) or [build locally](#development).
+2. Check that both files are directly inside `.obsidian/plugins/gsync-papao-mode/`. When updating, replace only those files to keep your settings and sync history.
 3. Restart Obsidian, open that vault and enable **GSync Papão Mode** under **Community plugins**.
 
 ## Configure Google OAuth
@@ -155,7 +155,7 @@ Settings sync does not create conflict copies. For files present on both sides, 
 
 ## Development
 
-Use a supported Node.js release, 22.19 or newer.
+Use Node.js 24 with npm 11 to match the release build. npm 10 can reject the lockfile because of the Moment security override.
 
 ```sh
 npm ci
